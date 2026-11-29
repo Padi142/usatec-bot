@@ -12,6 +12,7 @@ import httpx
 
 from .cats import GRID_LAYOUTS, CatClient, CatError, CatGenClient
 from .config import Config
+from .embeds import EmbedClient, PostLink, find_post_links
 from .features import (
     COOLDOWN_SECONDS,
     FEATURE_LABEL,
@@ -129,6 +130,11 @@ STICKER_RETRY_AFTER = 3600.0
 # Images the bot sent itself, kept so /sticker works on replies to them. They don't
 # come back as events, so there's no attachment id to fetch them by later.
 MAX_OWN_IMAGES = 50
+# Messages the bot sent, so a link in one of them never gets embedded.
+MAX_OWN_MESSAGES = 200
+# Posts embedded at the same time, across all groups.
+MAX_PARALLEL_EMBEDS = 2
+
 # Attachments /sticker downloads at most. Signal allows 100 MB.
 MAX_STICKER_SOURCE_BYTES = 25 * 1024 * 1024
 
@@ -353,6 +359,7 @@ class TldrBot:
         github: GitHubClient | None = None,  # None means no /feature and no announcements
         sticker_packs: StickerPackUploader | None = None,  # None means /sticker is disabled
         sleep_random: Callable[[], float] = random.random,
+        embeds: EmbedClient | None = None,  # None means links to posts aren't embedded
     ):
         self.cfg = cfg
         self.store = store
@@ -365,6 +372,10 @@ class TldrBot:
         self._sleep_random = sleep_random
         self._last_feature: dict[str, float] = {}  # sender id -> monotonic time of their last /feature
         self.sticker_packs = sticker_packs
+        self.embeds = embeds
+        self._embed_slot = asyncio.Semaphore(MAX_PARALLEL_EMBEDS)
+        # (group id, timestamp) of messages the bot sent, oldest first.
+        self._own_messages: dict[tuple[str, int], None] = {}
         self._tasks: set[asyncio.Task] = set()
         # Pack edits read the pack and upload a new one, so they take turns.
         self._sticker_lock = asyncio.Lock()
@@ -517,6 +528,7 @@ class TldrBot:
                     if self.store.add(message):
                         self._queue_reaction(event)
                         self._queue_sleep_reply(event)
+                        self._queue_embeds(event)
                 else:
                     log.info("/tldr from %s in group %s", event.sender_name, event.group_id)
                     self._spawn(self.run_tldr(event, command))
@@ -562,6 +574,9 @@ class TldrBot:
         )
         if timestamp is None:
             return
+        self._own_messages[(to.group_id, timestamp)] = None
+        while len(self._own_messages) > MAX_OWN_MESSAGES:
+            del self._own_messages[next(iter(self._own_messages))]
         image = next((data for content_type, data in attachments or [] if content_type.startswith("image/")), None)
         if image is not None:
             self._own_images[(to.group_id, timestamp)] = image
@@ -606,6 +621,25 @@ class TldrBot:
             await self.reply(msg, "🐈", attachments=[cat])
         except Exception:
             log.exception("/mackagen failed")
+
+    def _queue_embeds(self, msg: GroupMessage) -> None:
+        """Embed the social posts a message links to, unless the bot sent it."""
+        if self.embeds is None or not msg.body or (msg.group_id, msg.timestamp) in self._own_messages:
+            return
+        for link in find_post_links(msg.body):
+            self._spawn(self.run_embed(msg, link))
+
+    async def run_embed(self, msg: GroupMessage, link: PostLink) -> None:
+        """Reply with a post's text and media. Stays silent when no provider has the post."""
+        assert self.embeds is not None
+        try:
+            async with self._embed_slot, self.embeds.embed(link) as embed:
+                if embed is None:
+                    log.info("No embed for %s%s", link.platform, link.path)
+                    return
+                await self.reply(msg, embed.text, attachments=embed.attachments() or None)
+        except Exception:
+            log.exception("Embedding %s%s failed", link.platform, link.path)
 
     async def run_feature(self, msg: GroupMessage, command: FeatureCommand) -> None:
         try:
