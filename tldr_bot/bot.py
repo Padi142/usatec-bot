@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import random
 import re
 import time
 from collections.abc import Awaitable, Callable
@@ -91,6 +92,11 @@ PROMPT_RE = re.compile(r"^\s*/prompt(?:\s+(\S+)(?:\s+(.*?))?)?\s*$", re.IGNORECA
 # CET/CEST. The tzdata package is a dependency because slim Docker images
 # often ship without the system zoneinfo database.
 LOCAL_TZ = ZoneInfo("Europe/Prague")
+
+SLEEP_REPLY_TEXT = "PADEJ SPAT"
+SLEEP_REPLY_START_HOUR = 2
+SLEEP_REPLY_END_HOUR = 6  # exclusive
+SLEEP_REPLY_PROBABILITY = 0.05
 
 TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 
@@ -206,6 +212,12 @@ def parse_command(text: str) -> TldrCommand | None:
 def _now() -> datetime:
     """Current CET/CEST time; module-level so tests can freeze it."""
     return datetime.now(LOCAL_TZ)
+
+
+def is_late_night(now: datetime) -> bool:
+    """Whether now is in [02:00, 06:00) in Prague, including both sides of DST changes."""
+    hour = now.astimezone(LOCAL_TZ).hour
+    return SLEEP_REPLY_START_HOUR <= hour < SLEEP_REPLY_END_HOUR
 
 
 def _epoch_ms(dt: datetime) -> int:
@@ -339,6 +351,8 @@ class TldrBot:
         stickers: Stickers | None = None,  # None means stickers get no reactions
         github: GitHubClient | None = None,  # None means no /feature and no announcements
         sticker_packs: StickerPackUploader | None = None,  # None means /sticker is disabled
+        sleep_clock: Callable[[], datetime] = _now,
+        sleep_random: Callable[[], float] = random.random,
     ):
         self.cfg = cfg
         self.store = store
@@ -348,6 +362,8 @@ class TldrBot:
         self.cat_gen = cat_gen
         self.stickers = stickers
         self.github = github
+        self._sleep_clock = sleep_clock
+        self._sleep_random = sleep_random
         self._last_feature: dict[str, float] = {}  # sender id -> monotonic time of their last /feature
         self.sticker_packs = sticker_packs
         self._tasks: set[asyncio.Task] = set()
@@ -498,9 +514,10 @@ class TldrBot:
                 if command is None:
                     text = render_mentions(event.text, event.mentions, self.store.display_name)
                     message = ChatMessage(event.group_id, event.sender_id, event.sender_name, event.timestamp, text)
-                    # A redelivered message was already described and judged.
+                    # A redelivered message was already described, judged and considered for a reply.
                     if self.store.add(message):
                         self._queue_reaction(event)
+                        self._queue_sleep_reply(event)
                 else:
                     log.info("/tldr from %s in group %s", event.sender_name, event.group_id)
                     self._spawn(self.run_tldr(event, command))
@@ -785,6 +802,23 @@ class TldrBot:
     @property
     def reaction_rules(self) -> tuple[ReactionRule, ...]:
         return load_rules(self.store.setting(REACTION_RULES_SETTING))
+
+    def _queue_sleep_reply(self, msg: GroupMessage) -> None:
+        """Occasionally tell authors of ordinary late-night messages to go to sleep."""
+        body = msg.body or ""
+        if not body or body.startswith("/"):
+            return
+        if self.cfg.signal_number in (msg.sender_id, msg.sender_number):
+            return
+        if not is_late_night(self._sleep_clock()) or self._sleep_random() >= SLEEP_REPLY_PROBABILITY:
+            return
+        self._spawn(self.run_sleep_reply(msg))
+
+    async def run_sleep_reply(self, msg: GroupMessage) -> None:
+        try:
+            await self.reply(msg, SLEEP_REPLY_TEXT)
+        except Exception:
+            log.exception("Late-night sleep reply failed")
 
     def _queue_reaction(self, msg: GroupMessage) -> None:
         # Other attachments, like files and videos, have nothing to describe or judge.
