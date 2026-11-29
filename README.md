@@ -87,11 +87,18 @@ the bot asks public "fix embed" services instead, trying the next one when a ser
 | Bluesky   | Bluesky's public API, fxbsky.app                                 |
 
 When none of them has the post, the bot stays silent rather than posting a link nobody asked
-for. Threads isn't supported, because none of its fix-embed services currently work. Pictures can
-be up to 8 MB and videos up to 50 MB, at most 4 per post and 60 MB together, and bigger ones are
-left out. Bluesky videos are streams, so they come as their thumbnail. The bot only fetches from
-these services and the media hosts of each platform, over https. Set `EMBED_POSTS=false` to turn
-this off. The services see which posts are shared, but not who shared them.
+for. A service whose pictures or videos don't download is followed by the next one, for the media
+only: the text comes from the first service that had it. That's how Bluesky videos get attached,
+since Bluesky's API only has them as streams. Without fxbsky.app, they come as their thumbnail.
+Threads isn't supported, because none of its fix-embed services currently work.
+
+Pictures can be up to 8 MB and videos up to 50 MB, at most 4 per post and 60 MB together, and
+bigger ones are left out. An embed that isn't ready 90 seconds after the link was posted is
+dropped, and so are new links while 6 are already waiting. The bot only fetches from these
+services and each platform's media hosts, over https, and only when the host resolves to public
+addresses. It ignores messages from its own account, so on a linked personal account your own
+links get no embed. Set `EMBED_POSTS=false` to turn this off. The services see which posts are
+shared, but not who shared them.
 
 `/feature <request>` saves a feature request as a GitHub issue labeled `feature-request`,
 and replies with its link. Open requests get built in batches, see

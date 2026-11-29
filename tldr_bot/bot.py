@@ -134,6 +134,10 @@ MAX_OWN_IMAGES = 50
 MAX_OWN_MESSAGES = 200
 # Posts embedded at the same time, across all groups.
 MAX_PARALLEL_EMBEDS = 2
+# Embeds queued or running. Past this, new links get no embed, rather than a flood later on.
+MAX_PENDING_EMBEDS = 6
+# Seconds from when a link comes in, after which its embed is dropped instead of sent late.
+EMBED_DEADLINE = 90.0
 
 # Attachments /sticker downloads at most. Signal allows 100 MB.
 MAX_STICKER_SOURCE_BYTES = 25 * 1024 * 1024
@@ -376,6 +380,9 @@ class TldrBot:
         self._embed_slot = asyncio.Semaphore(MAX_PARALLEL_EMBEDS)
         # (group id, timestamp) of messages the bot sent, oldest first.
         self._own_messages: dict[tuple[str, int], None] = {}
+        # The texts of recent embed replies, oldest first, so they never get embedded themselves.
+        self._embed_texts: dict[str, None] = {}
+        self._pending_embeds = 0
         self._tasks: set[asyncio.Task] = set()
         # Pack edits read the pack and upload a new one, so they take turns.
         self._sticker_lock = asyncio.Lock()
@@ -622,24 +629,48 @@ class TldrBot:
         except Exception:
             log.exception("/mackagen failed")
 
+    def _is_own_message(self, msg: GroupMessage) -> bool:
+        """Whether the bot sent this: its account, one of its replies, or the text of one of its embeds.
+
+        On a linked personal account, the account is also its owner, whose links get no embed then.
+        """
+        own_account = self.cfg.signal_number in (msg.sender_number, msg.sender_id)
+        return (
+            own_account
+            or (msg.group_id, msg.timestamp) in self._own_messages
+            or (msg.body or "") in self._embed_texts
+        )
+
     def _queue_embeds(self, msg: GroupMessage) -> None:
         """Embed the social posts a message links to, unless the bot sent it."""
-        if self.embeds is None or not msg.body or (msg.group_id, msg.timestamp) in self._own_messages:
+        if self.embeds is None or not msg.body or self._is_own_message(msg):
             return
+        deadline = asyncio.get_running_loop().time() + EMBED_DEADLINE
         for link in find_post_links(msg.body):
-            self._spawn(self.run_embed(msg, link))
+            if self._pending_embeds >= MAX_PENDING_EMBEDS:
+                log.warning("Too many pending embeds, skipping %s%s", link.platform, link.path)
+                return
+            self._pending_embeds += 1
+            self._spawn(self.run_embed(msg, link, deadline))
 
-    async def run_embed(self, msg: GroupMessage, link: PostLink) -> None:
-        """Reply with a post's text and media. Stays silent when no provider has the post."""
+    async def run_embed(self, msg: GroupMessage, link: PostLink, deadline: float) -> None:
+        """Reply with a post's text and media, by the deadline or not at all. Stays silent when no provider has the post."""
         assert self.embeds is not None
         try:
-            async with self._embed_slot, self.embeds.embed(link) as embed:
+            async with asyncio.timeout_at(deadline), self._embed_slot, self.embeds.embed(link) as embed:
                 if embed is None:
                     log.info("No embed for %s%s", link.platform, link.path)
                     return
+                self._embed_texts[embed.text] = None
+                while len(self._embed_texts) > MAX_OWN_MESSAGES:
+                    del self._embed_texts[next(iter(self._embed_texts))]
                 await self.reply(msg, embed.text, attachments=embed.attachments() or None)
+        except TimeoutError:
+            log.info("Dropped the embed of %s%s, it wasn't ready in time", link.platform, link.path)
         except Exception:
             log.exception("Embedding %s%s failed", link.platform, link.path)
+        finally:
+            self._pending_embeds -= 1
 
     async def run_feature(self, msg: GroupMessage, command: FeatureCommand) -> None:
         try:

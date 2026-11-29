@@ -6,15 +6,20 @@ The first one that returns a usable post wins, so a dead service just falls thro
 
 Only known hosts are ever fetched: a link has to match a platform's URL pattern, the provider
 URLs are fixed, and the media URLs they return, and every redirect on the way, have to be https
-on that platform's media hosts. Media is downloaded into a temporary directory with size caps,
-and the directory is removed once the caller is done with it.
+on that platform's media hosts. Every connection also checks that the host resolves only to
+public addresses, so an allowed name pointing at a private network gets nothing. Responses are
+requested uncompressed, so the size caps apply to what's actually stored. Media is downloaded
+into a temporary directory, which is removed once the caller is done with it.
 """
 
 import asyncio
+import ipaddress
 import json
 import logging
 import re
+import socket
 import tempfile
+from collections.abc import Iterable
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -23,6 +28,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urljoin, urlsplit
 
+import httpcore
 import httpx
 
 log = logging.getLogger(__name__)
@@ -49,6 +55,8 @@ MAX_VIDEO_BITRATE = 2_500_000
 
 # Fix-embed services only render embeds for link-preview bots.
 USER_AGENT = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
+# FxBluesky only links a post's video for Telegram.
+TELEGRAM_USER_AGENT = "TelegramBot (like TwitterBot)"
 
 IMAGE_TYPES = frozenset({"image/jpeg", "image/png", "image/webp", "image/gif"})
 VIDEO_TYPES = frozenset({"video/mp4"})
@@ -91,6 +99,10 @@ class Embed:
 # --- link detection ------------------------------------------------------------
 
 _URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+# What may follow a post's ID, so "/status/20abc" isn't post 20.
+_END = r"(?=$|[/?#])"
+# Punctuation around a link in a sentence, like "(see https://x.com/a/status/1)."
+_TRAILING = ".,;:!?)]}…"
 
 # Each pattern matches host + path (without the scheme) and builds the path its providers take.
 _LINK_PATTERNS: tuple[tuple[Platform, re.Pattern[str], Callable[[re.Match[str]], str]], ...] = (
@@ -98,7 +110,7 @@ _LINK_PATTERNS: tuple[tuple[Platform, re.Pattern[str], Callable[[re.Match[str]],
         "x",
         re.compile(
             r"(?:www\.|mobile\.)?(?:twitter|x|fxtwitter|vxtwitter|fixupx|fixvx)\.com"
-            r"/(\w{1,15})/status(?:es)?/(\d{1,25})",
+            r"/(\w{1,15})/status(?:es)?/(\d{1,25})" + _END,
             re.IGNORECASE,
         ),
         lambda m: f"/{m[1]}/status/{m[2]}",
@@ -106,42 +118,42 @@ _LINK_PATTERNS: tuple[tuple[Platform, re.Pattern[str], Callable[[re.Match[str]],
     (
         "instagram",
         re.compile(
-            r"(?:www\.)?instagram\.com/(?:[\w.]{1,30}/)?(p|reels?|tv)/([\w-]{5,40})", re.IGNORECASE,
+            r"(?:www\.)?instagram\.com/(?:[\w.]{1,30}/)?(p|reels?|tv)/([\w-]{5,40})" + _END, re.IGNORECASE,
         ),
         lambda m: f"/{'reel' if m[1].lower().startswith('reel') else m[1].lower()}/{m[2]}/",
     ),
     (
         "tiktok",
-        re.compile(r"(?:www\.|m\.)?tiktok\.com/(@[\w.-]{1,40})/(video|photo)/(\d{1,25})", re.IGNORECASE),
+        re.compile(r"(?:www\.|m\.)?tiktok\.com/(@[\w.-]{1,40})/(video|photo)/(\d{1,25})" + _END, re.IGNORECASE),
         lambda m: f"/{m[1]}/{m[2].lower()}/{m[3]}",
     ),
     (
         # Share links, which fxTikTok resolves itself.
         "tiktok",
-        re.compile(r"(?:vm|vt)\.tiktok\.com/([\w-]{5,20})", re.IGNORECASE),
+        re.compile(r"(?:vm|vt)\.tiktok\.com/([\w-]{5,20})" + _END, re.IGNORECASE),
         lambda m: f"/{m[1]}/",
     ),
     (
         "tiktok",
-        re.compile(r"(?:www\.)?tiktok\.com/t/([\w-]{5,20})", re.IGNORECASE),
+        re.compile(r"(?:www\.)?tiktok\.com/t/([\w-]{5,20})" + _END, re.IGNORECASE),
         lambda m: f"/t/{m[1]}/",
     ),
     (
         "reddit",
         re.compile(
-            r"(?:www\.|old\.|new\.|m\.)?reddit\.com/r/(\w{1,30})/(?:comments/(\w{3,12})|s/(\w{5,20}))",
+            r"(?:www\.|old\.|new\.|m\.)?reddit\.com/r/(\w{1,30})/(?:comments/(\w{3,12})|s/(\w{5,20}))" + _END,
             re.IGNORECASE,
         ),
         lambda m: f"/comments/{m[2]}" if m[2] else f"/r/{m[1]}/s/{m[3]}",
     ),
     (
         "reddit",
-        re.compile(r"redd\.it/(\w{3,12})(?=$|[/?#])", re.IGNORECASE),
+        re.compile(r"redd\.it/(\w{3,12})" + _END, re.IGNORECASE),
         lambda m: f"/comments/{m[1]}",
     ),
     (
         "bluesky",
-        re.compile(r"bsky\.app/profile/([\w.:-]{3,253})/post/(\w{5,20})", re.IGNORECASE),
+        re.compile(r"bsky\.app/profile/([\w.:-]{3,253})/post/(\w{5,20})" + _END, re.IGNORECASE),
         lambda m: f"/profile/{m[1]}/post/{m[2]}",
     ),
 )
@@ -151,7 +163,7 @@ def find_post_links(text: str) -> list[PostLink]:
     """The post links in a message, in order, without duplicates, at most MAX_LINKS."""
     links: list[PostLink] = []
     for url in _URL_RE.findall(text):
-        rest = url.split("://", 1)[1]
+        rest = url.split("://", 1)[1].rstrip(_TRAILING)
         for platform, pattern, to_path in _LINK_PATTERNS:
             if (m := pattern.match(rest)) is not None:
                 link = PostLink(platform, to_path(m))
@@ -176,6 +188,73 @@ def host_allowed(url: str, hosts: frozenset[str]) -> bool:
     if parts.scheme != "https" or not host or port not in (None, 443):
         return False
     return any(host == h or host.endswith("." + h) for h in hosts)
+
+
+def is_public_ip(ip: str) -> bool:
+    """Whether an address is globally routable, so not private, loopback, link-local or reserved."""
+    try:
+        address = ipaddress.ip_address(ip.split("%", 1)[0])  # without an IPv6 zone
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address.is_global and not address.is_multicast
+
+
+async def public_addresses(host: str, port: int) -> list[str]:
+    """The addresses host resolves to, if all of them are public. Raises httpcore.ConnectError otherwise."""
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as e:
+        raise httpcore.ConnectError(f"Can't resolve {host}: {e}") from e
+    addresses = list(dict.fromkeys(str(info[4][0]) for info in infos))
+    if not addresses or not all(is_public_ip(a) for a in addresses):
+        raise httpcore.ConnectError(f"{host} resolves to a non-public address: {addresses}")
+    return addresses
+
+
+class PublicOnlyBackend(httpcore.AsyncNetworkBackend):
+    """Connects only to public addresses, checked when each connection opens, redirects included.
+
+    It connects to the checked address itself, so the name can't resolve differently in between.
+    TLS still verifies the certificate against the hostname, which httpcore passes separately.
+    """
+
+    def __init__(self, inner: httpcore.AsyncNetworkBackend):
+        self._inner = inner
+
+    async def connect_tcp(
+        self, host: str, port: int, timeout: float | None = None, local_address: str | None = None,
+        socket_options: Iterable[httpcore.SOCKET_OPTION] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        error: Exception | None = None
+        for address in await public_addresses(host, port):
+            try:
+                return await self._inner.connect_tcp(address, port, timeout, local_address, socket_options)
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as e:
+                error = e
+        assert error is not None
+        raise error
+
+    async def connect_unix_socket(
+        self, path: str, timeout: float | None = None,
+        socket_options: Iterable[httpcore.SOCKET_OPTION] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise httpcore.ConnectError("Unix sockets aren't allowed")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+def public_only_transport() -> httpx.AsyncHTTPTransport:
+    """httpx's usual transport, with its connection pool connecting through PublicOnlyBackend.
+
+    httpx has no public option for the network backend, so this swaps it on the pool.
+    """
+    transport = httpx.AsyncHTTPTransport()
+    pool = transport._pool
+    pool._network_backend = PublicOnlyBackend(pool._network_backend)
+    return transport
 
 
 # --- OpenGraph parsing ---------------------------------------------------------
@@ -203,10 +282,11 @@ def parse_meta(html: str) -> dict[str, list[str]]:
 
 
 def _first(meta: dict[str, list[str]], *keys: str) -> str | None:
+    """The first non-blank value of keys, as it is: post text keeps its own spacing."""
     for key in keys:
         for value in meta.get(key, []):
             if value.strip():
-                return value.strip()
+                return value
     return None
 
 
@@ -253,7 +333,7 @@ def vxreddit_post(meta: dict[str, list[str]], base_url: str) -> Post:
     site = _first(meta, "og:site_name") or ""
     author = m[1] if (m := _VXREDDIT_SITE_RE.match(site)) else None
     title = _first(meta, "og:title")
-    if title == "vxReddit":
+    if title is not None and title.strip() == "vxReddit":
         title = None
     text = "\n\n".join(t for t in (title, description) if t) or None
     return Post(author, text, og_media(meta, base_url))
@@ -316,7 +396,11 @@ def vxtwitter_post(data: object) -> Post:
 
 
 def bluesky_post(data: object) -> Post:
-    """A post from app.bsky.feed.getPostThread. Videos are HLS streams, so they get their thumbnail."""
+    """A post from app.bsky.feed.getPostThread.
+
+    Videos are HLS playlists, which can't be attached, so their download fails and the next
+    provider gets a go at the video. The thumbnail is there for when none can.
+    """
     post = ((data.get("thread") if isinstance(data, dict) else None) or {}).get("post")
     if not isinstance(post, dict):
         raise EmbedError("Bluesky returned no post")
@@ -330,8 +414,9 @@ def bluesky_post(data: object) -> Post:
         case "app.bsky.embed.images#view":
             media = [Media("image", i["fullsize"]) for i in embed.get("images") or []
                      if isinstance(i, dict) and isinstance(i.get("fullsize"), str)]
-        case "app.bsky.embed.video#view" if isinstance(embed.get("thumbnail"), str):
-            media = [Media("image", embed["thumbnail"])]
+        case "app.bsky.embed.video#view":
+            media = [Media(kind, embed[key]) for kind, key in (("video", "playlist"), ("image", "thumbnail"))
+                     if isinstance(embed.get(key), str)]
     return Post(_author(author.get("displayName"), author.get("handle")), text, tuple(media))
 
 
@@ -353,7 +438,7 @@ class Page:
     body: bytes
 
 
-Fetch = Callable[[str], Awaitable[Page]]
+Fetch = Callable[[str, str], Awaitable[Page]]  # (url, user agent)
 
 
 def _same_path(link: PostLink) -> str:
@@ -369,7 +454,7 @@ class JsonProvider:
     path: Callable[[PostLink], str] = _same_path
 
     async def post(self, link: PostLink, fetch: Fetch) -> Post:
-        page = await fetch(self.base + self.path(link))
+        page = await fetch(self.base + self.path(link), USER_AGENT)
         try:
             data = json.loads(page.body)
         except ValueError as e:
@@ -383,9 +468,10 @@ class OgProvider:
     name: str
     base: str
     parse: Callable[[dict[str, list[str]], str], Post] = og_post
+    user_agent: str = USER_AGENT
 
     async def post(self, link: PostLink, fetch: Fetch) -> Post:
-        page = await fetch(self.base + link.path)
+        page = await fetch(self.base + link.path, self.user_agent)
         if page.content_type != "text/html":
             raise EmbedError(f"{self.name} didn't return a page")
         return self.parse(parse_meta(page.body.decode("utf-8", "replace")), page.url)
@@ -436,18 +522,38 @@ PLATFORMS: dict[Platform, PlatformConfig] = {
     "bluesky": PlatformConfig(
         (
             JsonProvider("Bluesky", "https://public.api.bsky.app", bluesky_post, _bluesky_path),
-            OgProvider("FxBluesky", "https://fxbsky.app", fxbsky_post),
+            OgProvider("FxBluesky", "https://fxbsky.app", fxbsky_post, TELEGRAM_USER_AGENT),
         ),
-        frozenset({"cdn.bsky.app", "video.bsky.app", "video.cdn.bsky.app"}),
+        # FxBluesky's videos go through fxtwitter's redirector to its own cache.
+        frozenset({"cdn.bsky.app", "video.bsky.app", "video.cdn.bsky.app", "api.fxtwitter.com", "pds-cache.fxbsky.app"}),
     ),
 }
 
 
+def _trim_blank_lines(text: str) -> str:
+    lines = text.split("\n")
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(lines)
+
+
+def has_text(post: Post) -> bool:
+    return bool(post.text and post.text.strip())
+
+
 def format_post(post: Post) -> str:
-    text = (post.text or "").strip()
+    """The author's line, then the text as posted, cut at MAX_TEXT_CHARS with an ellipsis."""
+    text = _trim_blank_lines(post.text or "")
     if len(text) > MAX_TEXT_CHARS:
-        text = text[: MAX_TEXT_CHARS - 1].rstrip() + "…"
-    return "\n".join(part for part in (post.author, text) if part)
+        text = text[: MAX_TEXT_CHARS - 1] + "…"
+    author = _trim_blank_lines(post.author or "")
+    return "\n".join(part for part in (author, text) if part)
+
+
+# Anything a provider's odd response can make a parser raise, besides our own errors.
+_PROVIDER_ERRORS = (httpx.HTTPError, EmbedError, ValueError, TypeError, KeyError, IndexError, AttributeError)
 
 
 # --- client --------------------------------------------------------------------
@@ -455,9 +561,12 @@ def format_post(post: Post) -> str:
 class EmbedClient:
     def __init__(self, platforms: dict[Platform, PlatformConfig] = PLATFORMS):
         self.platforms = platforms
-        # Redirects are followed by hand, so each hop's host gets checked.
+        # Redirects are followed by hand, so each hop's host gets checked. Uncompressed, so a
+        # small compressed response can't expand past the size caps. No proxies from the
+        # environment, so DNS stays on this machine where the address check runs.
         self._http = httpx.AsyncClient(
-            timeout=REQUEST_TIMEOUT, follow_redirects=False, headers={"User-Agent": USER_AGENT},
+            transport=public_only_transport(), timeout=REQUEST_TIMEOUT, follow_redirects=False,
+            trust_env=False, headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"},
         )
 
     async def close(self) -> None:
@@ -466,71 +575,80 @@ class EmbedClient:
     @asynccontextmanager
     async def embed(self, link: PostLink) -> AsyncIterator[Embed | None]:
         """Fetch a post and its media, or None if no provider could. The files go away on exit."""
-        config = self.platforms[link.platform]
-        hosts = config.hosts
         with tempfile.TemporaryDirectory(prefix="embed-") as tmp:
             embed = None
             try:
                 async with asyncio.timeout(EMBED_TIMEOUT):
-                    embed = await self._embed(link, config, hosts, Path(tmp))
+                    embed = await self._embed(link, self.platforms[link.platform], Path(tmp))
             except TimeoutError:
                 log.warning("Embedding %s%s took over %ss", link.platform, link.path, EMBED_TIMEOUT)
             yield embed
 
-    async def _embed(self, link: PostLink, config: PlatformConfig, hosts: frozenset[str], tmp: Path) -> Embed | None:
-        post = await self.post(link, config, hosts)
-        if post is None:
+    async def _embed(self, link: PostLink, config: PlatformConfig, tmp: Path) -> Embed | None:
+        """The text of the first provider that has it, with the media of the first whose media all downloaded.
+
+        When no provider's media all downloaded, the most media any of them got. Later providers
+        are only asked when an earlier one fell short, and their text is often rougher.
+        """
+        hosts = config.hosts
+        text: str | None = None
+        best: tuple[tuple[str, Path], ...] = ()
+        for i, provider in enumerate(config.providers):
+            try:
+                post = await provider.post(link, lambda url, user_agent: self._get(url, hosts, user_agent))
+            except _PROVIDER_ERRORS as e:
+                log.info("%s failed for %s: %s", provider.name, link.path, e)
+                continue
+            media = post.media[:MAX_MEDIA]
+            files = tuple(await self._download_all(media, hosts, tmp / str(i)))
+            if text is None and has_text(post):
+                text = format_post(post)
+            if len(files) > len(best):
+                best = files
+            if (files or has_text(post)) and len(files) == len(media):
+                return Embed(text or format_post(post), files)
+            log.info("%s got %d of %d media for %s", provider.name, len(files), len(media), link.path)
+        if text is None and not best:
             return None
+        return Embed(text or "", best)
+
+    async def _download_all(self, media: tuple[Media, ...], hosts: frozenset[str], tmp: Path) -> list[tuple[str, Path]]:
+        """The media that downloaded, within MAX_TOTAL_BYTES together."""
+        tmp.mkdir()
         files: list[tuple[str, Path]] = []
         budget = MAX_TOTAL_BYTES
-        for i, media in enumerate(post.media[:MAX_MEDIA]):
+        for i, item in enumerate(media):
             try:
-                if (file := await self._download(media, hosts, tmp / str(i), budget)) is not None:
+                if (file := await self._download(item, hosts, tmp / str(i), budget)) is not None:
                     files.append(file)
                     budget -= file[1].stat().st_size
             except (httpx.HTTPError, EmbedError) as e:
-                log.info("Skipping %s from %s: %s", media.kind, link.platform, e)
-        text = format_post(post)
-        if not files and not (post.text or "").strip():
-            return None
-        return Embed(text, tuple(files))
+                log.info("Skipping a %s: %s", item.kind, e)
+        return files
 
-    async def post(self, link: PostLink, config: PlatformConfig, hosts: frozenset[str]) -> Post | None:
-        """The post from the first provider that has it, or None when none does."""
-        fetch: Fetch = lambda url: self._get(url, hosts)
-        for provider in config.providers:
-            try:
-                post = await provider.post(link, fetch)
-            except (httpx.HTTPError, EmbedError) as e:
-                log.info("%s failed for %s: %s", provider.name, link.path, e)
-                continue
-            if post.text or post.media:
-                return post
-            log.info("%s had nothing for %s", provider.name, link.path)
-        return None
-
-    async def _get(self, url: str, hosts: frozenset[str]) -> Page:
+    async def _get(self, url: str, hosts: frozenset[str], user_agent: str = USER_AGENT) -> Page:
         """GET a page or API response of at most MAX_PAGE_BYTES."""
-        async with self._stream(url, hosts) as resp:
-            body = bytearray()
-            async for chunk in resp.aiter_bytes():
-                body += chunk
-                if len(body) > MAX_PAGE_BYTES:
-                    raise EmbedError(f"{url} is too big")
+        async with self._stream(url, hosts, user_agent) as resp:
+            body = await _read_capped(resp, MAX_PAGE_BYTES)
+            if body is None:
+                raise EmbedError(f"{url} is too big")
             content_type = resp.headers.get("content-type", "").split(";")[0].strip().lower()
-            return Page(str(resp.url), content_type, bytes(body))
+            return Page(str(resp.url), content_type, body)
 
     @asynccontextmanager
-    async def _stream(self, url: str, hosts: frozenset[str]) -> AsyncIterator[httpx.Response]:
-        """GET url, following only redirects that stay on allowed hosts."""
+    async def _stream(self, url: str, hosts: frozenset[str], user_agent: str = USER_AGENT) -> AsyncIterator[httpx.Response]:
+        """GET url, following only redirects that stay on allowed hosts. The body is left unread."""
         for _ in range(MAX_REDIRECTS + 1):
             if not host_allowed(url, hosts):
                 raise EmbedError(f"Not fetching {urlsplit(url).hostname}: not an allowed host")
-            async with self._http.stream("GET", url) as resp:
+            async with self._http.stream("GET", url, headers={"User-Agent": user_agent}) as resp:
                 if resp.is_redirect and (location := resp.headers.get("location")):
                     url = urljoin(url, location)
                     continue
                 resp.raise_for_status()
+                encoding = resp.headers.get("content-encoding", "identity").strip().lower()
+                if encoding not in ("", "identity"):
+                    raise EmbedError(f"{url} came {encoding}-compressed, though it was asked not to be")
                 yield resp
                 return
         raise EmbedError("Too many redirects")
@@ -551,6 +669,7 @@ class EmbedClient:
                 return None
             size = 0
             with dest.open("wb") as f:
+                # _stream turned away compressed responses, so these are as big as they look.
                 async for chunk in resp.aiter_bytes():
                     size += len(chunk)
                     if size > limit:
@@ -558,3 +677,13 @@ class EmbedClient:
                         return None
                     f.write(chunk)
         return content_type, dest
+
+
+async def _read_capped(resp: httpx.Response, limit: int) -> bytes | None:
+    """A response's body, or None once it passes limit. _stream turned away compressed ones."""
+    body = bytearray()
+    async for chunk in resp.aiter_bytes():
+        body += chunk
+        if len(body) > limit:
+            return None
+    return bytes(body)
