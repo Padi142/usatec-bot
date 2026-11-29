@@ -2223,13 +2223,14 @@ async def test_sticker_uses_vision_emoji_when_none_is_given():
     assert model == bot.cfg.vision_model
 
 
-async def test_explicit_sticker_emoji_wins_without_calling_vision():
+@pytest.mark.parametrize("emoji", ["🐦", "1️⃣"])
+async def test_explicit_sticker_emoji_wins_without_calling_vision(emoji):
     bot = sticker_bot()
     bot.llm.image_emoji = LLMError("must not be called")
-    bot.handle(envelope(group_data("/sticker 🐦", ts=1, attachments=[{"contentType": "image/png", "id": "a.jpg"}])))
+    bot.handle(envelope(group_data(f"/sticker {emoji}", ts=1, attachments=[{"contentType": "image/png", "id": "a.jpg"}])))
     await finish_tasks(bot)
 
-    assert [s.emoji for s in bot.sticker_packs.uploads[0]] == ["🐦"]
+    assert [s.emoji for s in bot.sticker_packs.uploads[0]] == [emoji]
     assert bot.llm.image_emoji_requests == []
 
 
