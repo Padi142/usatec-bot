@@ -667,12 +667,18 @@ class TldrBot:
             self._spawn(self.run_embed(msg, link, deadline))
 
     async def run_embed(self, msg: GroupMessage, link: PostLink, deadline: float) -> None:
-        """Reply with a post's text and media, by the deadline or not at all. Stays silent when no provider has the post."""
+        """Reply with a post's text and media, by the deadline or not at all.
+
+        When no provider has the post, it says why if the platform does (an age-restricted
+        Instagram post, say), and stays silent otherwise.
+        """
         assert self.embeds is not None
         try:
             async with asyncio.timeout_at(deadline), self._embed_slot, self.embeds.embed(link) as embed:
                 if embed is None:
                     log.info("No embed for %s%s", link.platform, link.path)
+                    if (reason := await self.embeds.unavailable_reason(link)) is not None:
+                        await self.reply(msg, reason)
                     return
                 self._embed_texts[(msg.group_id, embed.text)] = None
                 while len(self._embed_texts) > MAX_OWN_MESSAGES:
