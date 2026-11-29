@@ -39,6 +39,8 @@ services:
       # Coolify fills this in with the commit it deployed.
       - SOURCE_COMMIT=${SOURCE_COMMIT:-}
       - SIGNAL_CLI_DIR=/signal-cli
+      - AGENT_URL=${AGENT_URL:-http://agent:8787}
+      - ASK_MODEL=${ASK_MODEL:-agentic}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       - TZ=${TZ:-Europe/Prague}
     volumes:
@@ -54,6 +56,25 @@ services:
       retries: 3
     depends_on:
       - signal-api
+      - agent
+    restart: unless-stopped
+
+  # The /ask web-research agent. It gets only what it needs: the LLM endpoint and the Exa key,
+  # no Signal volume and no other secrets. The bot sends it nothing but the question.
+  agent:
+    build: ./agent
+    environment:
+      - LLM_API_KEY=${LLM_API_KEY:?}
+      - LLM_BASE_URL=${LLM_BASE_URL:-https://llm.ai.e-infra.cz/v1}
+      - ASK_MODEL=${ASK_MODEL:-agentic}
+      - EXA_API_KEY=${EXA_API_KEY:-}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:8787/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+    # No published ports: only the bot calls it, over the compose network.
     restart: unless-stopped
 
   discord-bot:

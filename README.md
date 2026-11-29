@@ -60,7 +60,24 @@ bot is linked to your own account, use Note to Self for this.
 same slugs as `/model`, so embedding and decision models are rejected. Each model works on one
 request at a time, shared with `/tldr`.
 
-Signal doesn't render Markdown, so the bot turns the Markdown in LLM output (`/tldr`, `/prompt`
+`/ask <question>` researches a question on the web and replies with a short answer and its sources,
+in the language of the question. `/ask glm-5.3 <question>` uses that model for one question. The
+first word only counts as a model when `/model` lists one by that name, so `/ask python 3.15 changes?`
+asks about Python with the default model, `ASK_MODEL` (by default the `agentic` alias). The model
+has to support tool calling; one that doesn't gets a "can't use tools" reply. A small agent built on
+the [AI SDK](https://ai-sdk.dev) answers it, in the `agent` container (see [`agent/`](agent/)), with
+two tools: Exa web search (`EXA_API_KEY`) and fetching a page's text. Without `EXA_API_KEY` it can
+only read pages, and the reply says so.
+
+The agent gets only the question: no chat history, names or other messages. Its container has only
+the LLM and Exa keys, and it isn't published on any port. It only fetches URLs from the question or its search
+results (and where they redirect), never links found inside pages, so a page can't make it send the
+question elsewhere. It only fetches http(s) pages on public addresses, checked at connect time and again on every redirect, and reads at most 2 MB of a page.
+The bot researches one question at a time, each person can ask once a minute, questions can have
+up to 1000 characters, and an answer has 90 seconds. It shares the per-model limit with `/tldr` and
+`/prompt`. The question goes to e-INFRA, and its search terms to Exa.
+
+Signal doesn't render Markdown, so the bot turns the Markdown in LLM output (`/tldr`, `/prompt`, `/ask`
 and "What's new": bold, italic, strikethrough, `code`, code blocks, `||spoilers||`, headings,
 bullets and links) into Signal's own text styles. Everything else is sent as written, so what
 people typed is never restyled.
@@ -163,7 +180,7 @@ message as it arrives, photos included, to describe pictures and pick a reaction
 ```
 Signal  <-->  signal-cli-rest-api (docker, json-rpc mode)  <-- websocket/HTTP -->  tldr_bot  -->  llm.ai.e-infra.cz
                                                                                       |
-                                                                                   SQLite
+                                                                            SQLite, agent (/ask)  -->  e-INFRA, Exa, web pages
 ```
 
 ## Setup
@@ -262,7 +279,7 @@ and run `docker compose up -d` again.
    (Docker Compose location: `/docker-compose.yml`). Nixpacks won't work: it only
    builds the bot and leaves out the Signal API container.
 2. Under **Environment Variables**, set `SIGNAL_NUMBER`, `LLM_API_KEY`, `DISCORD_TOKEN`,
-   `CAT_GEN_API_KEY` and `GITHUB_TOKEN`. Optionally set `DISCORD_GUILD_ID` to register Discord commands in one server.
+   `CAT_GEN_API_KEY`, `GITHUB_TOKEN` and `EXA_API_KEY`. Optionally set `ASK_MODEL`. Optionally set `DISCORD_GUILD_ID` to register Discord commands in one server.
    Don't add a domain; these services use outbound connections.
    Don't add port mappings either. Coolify publishes them on all interfaces
    (it drops a `127.0.0.1:` prefix), which would expose the unauthenticated Signal API.
@@ -281,10 +298,11 @@ and run `docker compose up -d` again.
    step 3a or 3b above with `localhost:8080`.
 5. Once the account is linked, use **Restart** in Coolify so the Signal API picks up the account.
 
-All three services have healthchecks in `docker-compose.yml`, which Coolify shows as the app's status.
+All four services have healthchecks in `docker-compose.yml`, which Coolify shows as the app's status.
 The Signal API is healthy when its `/v1/health` endpoint answers. The bot is healthy while it's
 connected to the Signal API, so it shows as unhealthy until the account is linked.
-The Discord bot becomes healthy once its gateway connection is ready.
+The Discord bot becomes healthy once its gateway connection is ready, and the agent once it answers
+on `/health`.
 
 For an existing Signal application, keep `/docker-compose.yml` as the Compose location,
 load this updated definition, set `DISCORD_TOKEN` and `CAT_GEN_API_KEY`, and redeploy.
@@ -357,7 +375,11 @@ a lost connection or a stalled event loop. Invite the bot as described above bef
 
 ```sh
 uv run pytest
+cd agent && pnpm install && pnpm test && pnpm typecheck
 ```
+
+To try the agent on its own, run `pnpm build && LLM_API_KEY=... node dist/server.js` in `agent/`
+and `curl localhost:8787/ask -d '{"question": "..."}'`.
 
 ## Configuration
 

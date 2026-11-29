@@ -87,15 +87,41 @@ class Choice:
     confidence: float  # the model's probability for this label, from 0 to 1
 
 
+MAX_LOGGED_CHARS = 100
+_SECRET_RES = (
+    (re.compile(r"\b(bearer|basic)\s+[^\s\"',}]+", re.IGNORECASE), r"\1 [redacted]"),
+    (
+        re.compile(
+            r"((?:authorization|api[-_]?key|x-api-key|token|secret|password)[\"']?\s*[:=]\s*[\"']?)[^\s\"',}]+",
+            re.IGNORECASE,
+        ),
+        r"\1[redacted]",
+    ),
+    (re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}"), "[redacted]"),
+    (re.compile(r"\b[A-Za-z0-9_\-+/]{32,}={0,2}"), "[redacted]"),
+)
+
+
+def redact(text: str, max_chars: int = MAX_LOGGED_CHARS) -> str:
+    """Error text that's safe to log: one line, at most max_chars, with anything like a key redacted.
+
+    Upstream error bodies can echo headers or keys, so they never reach the logs as they are.
+    """
+    for pattern, replacement in _SECRET_RES:
+        text = pattern.sub(replacement, text)
+    text = " ".join(text.split())
+    return text if len(text) <= max_chars else text[:max_chars] + "…"
+
+
 @contextmanager
 def _llm_errors() -> Iterator[None]:
-    """Turn request failures and malformed responses into LLMError."""
+    """Turn request failures and malformed responses into LLMError, with a message that's safe to log."""
     try:
         yield
     except httpx.HTTPStatusError as e:
-        raise LLMError(f"HTTP {e.response.status_code}: {e.response.text[:300]}") from e
-    except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as e:
-        raise LLMError(f"{type(e).__name__}: {e}") from e
+        raise LLMError(f"HTTP {e.response.status_code}: {redact(e.response.text)}") from e
+    except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError, AttributeError) as e:
+        raise LLMError(f"{type(e).__name__}: {redact(str(e))}") from e
 
 
 class LLMClient:
@@ -118,7 +144,8 @@ class LLMClient:
         with _llm_errors():
             resp = await self._http.get("/models", timeout=QUICK_TIMEOUT)
             resp.raise_for_status()
-            slugs = [m["id"] for m in resp.json()["data"]]
+            # Entries without a string id are skipped, so one bad entry doesn't hide the rest.
+            slugs = [m["id"] for m in resp.json()["data"] if isinstance(m, dict) and isinstance(m.get("id"), str)]
 
         statuses = await self._fetch_statuses()
         return [

@@ -10,6 +10,8 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from . import ask
+from .ask import AgentClient, AgentError, AskCommand, format_answer, parse_ask_command, split_model
 from .cats import GRID_LAYOUTS, CatClient, CatError, CatGenClient
 from .commands import normalize_command
 from .config import Config
@@ -355,6 +357,22 @@ def build_transcript(messages: list[ChatMessage], max_chars: int) -> tuple[str, 
     return "\n".join(lines), len(lines)
 
 
+def _ask_error_reply(error: AgentError | TimeoutError, model: str) -> str:
+    """What to tell the sender when /ask fails."""
+    code = error.code if isinstance(error, AgentError) else "timeout"
+    match code:
+        case "unavailable":
+            return "/ask is unavailable right now, try again later."
+        case "tools_unsupported":
+            return f"{model} can't use tools, try another model."
+        case "timeout":
+            return "Researching that took too long, try a simpler question."
+        case "busy":
+            return "I'm researching other questions, try again in a bit."
+        case "failed":
+            return f"Sorry, I couldn't get an answer from {model} right now."
+
+
 class TldrBot:
     def __init__(
         self,
@@ -371,6 +389,7 @@ class TldrBot:
         embeds: EmbedClient | None = None,  # None means links to posts aren't embedded
         courses: CourseClient | None = None,
         muni_courses: MuniCourseClient | None = None,
+        agent: AgentClient | None = None,  # None means /ask is disabled
     ):
         self.cfg = cfg
         self.store = store
@@ -392,6 +411,9 @@ class TldrBot:
         self._pending_embeds = 0
         self.courses = courses or CourseClient()
         self.muni_courses = muni_courses or MuniCourseClient()
+        self.agent = agent
+        self._last_ask: dict[str, float] = {}  # sender id -> monotonic time of their last /ask
+        self._asks_running = 0
         self._tasks: set[asyncio.Task] = set()
         # Pack edits read the pack and upload a new one, so they take turns.
         self._sticker_lock = asyncio.Lock()
@@ -518,6 +540,9 @@ class TldrBot:
             case GroupMessage() if (model_command := parse_model_command(command_text)) is not None:
                 log.info("/model from %s in group %s", event.sender_name, event.group_id)
                 self._spawn(self.run_model(event, model_command))
+            case GroupMessage() if (ask_command := parse_ask_command(command_body)) is not None:
+                log.info("/ask from %s in group %s", event.sender_name, event.group_id)
+                self._spawn(self.run_ask(event, ask_command))
             # The body, so that a /prompt sent as a reply still counts as one.
             case GroupMessage() if (prompt_command := parse_prompt_command(command_body)) is not None:
                 log.info("/prompt from %s in group %s", event.sender_name, event.group_id)
@@ -1191,17 +1216,18 @@ class TldrBot:
             return None
         return found.slug
 
-    async def _one_per_model(self, msg: GroupMessage, model: str, generate: Callable[[], Awaitable[None]]) -> None:
-        """Run a generation, unless this model already has one running."""
+    async def _one_per_model(self, msg: GroupMessage, model: str, generate: Callable[[], Awaitable[None]]) -> bool:
+        """Run a generation, unless this model already has one running. Returns whether it ran."""
         # No await between the check and the add, so this can't race.
         if model in self._busy_models:
             await self.reply(msg, f"I'm still working on another request with {model}, try again once it's done.")
-            return
+            return False
         self._busy_models.add(model)
         try:
             await generate()
         finally:
             self._busy_models.discard(model)
+        return True
 
     async def run_prompt(self, msg: GroupMessage, command: PromptCommand) -> None:
         try:
@@ -1218,6 +1244,108 @@ class TldrBot:
             return
         prompt = command.prompt  # keeps the narrowed type inside the lambda
         await self._one_per_model(msg, model, lambda: self._answer_prompt(msg, prompt, model))
+
+    async def run_ask(self, msg: GroupMessage, command: AskCommand) -> None:
+        try:
+            await self._run_ask(msg, command)
+        except Exception:
+            log.exception("/ask failed")
+
+    async def _run_ask(self, msg: GroupMessage, command: AskCommand) -> None:
+        # The whole command gets ASK_TIMEOUT from when it arrived, the model lookup included.
+        deadline = asyncio.get_running_loop().time() + ask.ASK_TIMEOUT
+        if self.agent is None:
+            await self.reply(msg, "/ask isn't set up (AGENT_URL is missing).")
+            return
+        if command.text is None:
+            await self.reply(
+                msg,
+                "Usage: /ask <question>, or /ask <slug> <question> to use another model.\n"
+                "I research it on the web and reply with sources.",
+            )
+            return
+        if len(command.text) > ask.MAX_QUESTION_CHARS:
+            await self.reply(msg, f"That question is too long, the limit is {ask.MAX_QUESTION_CHARS} characters.")
+            return
+        # The guards run before any work, so a sender on cooldown or a busy bot costs no requests.
+        # No await from the checks to the reservation below, so a burst can't slip through.
+        previous = self._last_ask.get(msg.sender_id)
+        now = time.monotonic()
+        if previous is not None and now - previous < ask.COOLDOWN_SECONDS:
+            await self.reply(msg, f"You can ask one question every {ask.COOLDOWN_SECONDS} seconds, try again later.")
+            return
+        if self._asks_running >= ask.MAX_PARALLEL_ASKS:
+            await self.reply(msg, "I'm researching another question, try again once it's done.")
+            return
+        if (busy := self._busy_ask_model(command.text)) is not None:
+            await self.reply(msg, f"I'm still working on another request with {busy}, try again once it's done.")
+            return
+        self._last_ask[msg.sender_id] = now
+        self._asks_running += 1
+        try:
+            async with asyncio.timeout_at(deadline):
+                slug, question = await self._ask_model(command.text)
+                model = slug or self.cfg.ask_model
+                # Checked again: the model may have got busy during the lookup. The turn is
+                # given back before the reply, so a slow send can't cost it.
+                if model in self._busy_models:
+                    self._restore_ask_cooldown(msg.sender_id, previous)
+                    await self.reply(msg, f"I'm still working on another request with {model}, try again once it's done.")
+                    return
+                await self._one_per_model(msg, model, lambda: self._answer_ask(msg, question, model))
+        except TimeoutError:
+            log.error("/ask took over %ss", ask.ASK_TIMEOUT)
+            await self.reply(msg, _ask_error_reply(TimeoutError(), self.cfg.ask_model))
+        finally:
+            self._asks_running -= 1
+
+    def _busy_ask_model(self, text: str) -> str | None:
+        """The busy model a question would use, as far as that's known without the model list.
+
+        A first word that names a busy model is that model, since only real models get busy.
+        A question of one word always uses the default. Otherwise the first word might name
+        another, free model, which only the lookup can tell.
+        """
+        words = text.split(maxsplit=1)
+        if len(words) == 2:
+            first = words[0].lower()
+            if (busy := next((m for m in self._busy_models if m.lower() == first), None)) is not None:
+                return busy
+            return None
+        return self.cfg.ask_model if self.cfg.ask_model in self._busy_models else None
+
+    def _restore_ask_cooldown(self, sender_id: str, previous: float | None) -> None:
+        """Give back a turn that ended in a "busy" reply."""
+        if previous is None:
+            self._last_ask.pop(sender_id, None)
+        else:
+            self._last_ask[sender_id] = previous
+
+    async def _ask_model(self, text: str) -> tuple[str | None, str]:
+        """A leading model slug and the question. Without the model list, it's all the question."""
+        if len(text.split(maxsplit=1)) < 2:
+            return None, text
+        try:
+            async with asyncio.timeout(QUICK_TIMEOUT):
+                models = await self.llm.available_models()
+        except (LLMError, TimeoutError) as e:
+            log.warning("Model list failed, reading /ask's first word as part of the question: %s", e)
+            return None, text
+        return split_model(text, [m.slug for m in models if ask.MODEL_SLUG_RE.fullmatch(m.slug)])
+
+    async def _answer_ask(self, msg: GroupMessage, question: str, model: str) -> None:
+        assert self.agent is not None
+        await self.signal.set_typing(msg.group_id, True)
+        try:
+            answer = await self.agent.ask(question, model)
+        except AgentError as e:
+            log.error("/ask with %s failed: %s", model, e)
+            await self.reply(msg, _ask_error_reply(e, model))
+            return
+        finally:
+            await self.signal.set_typing(msg.group_id, False)
+        note = None if model == self.cfg.ask_model else model
+        await self.reply(msg, format_answer(answer, note), markdown=True)
 
     async def _answer_prompt(self, msg: GroupMessage, prompt: str, model: str) -> None:
         await self.signal.set_typing(msg.group_id, True)

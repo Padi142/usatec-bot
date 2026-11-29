@@ -1,0 +1,337 @@
+import asyncio
+import json
+
+import httpx
+import pytest
+
+from tests.test_bot import GROUP, envelope, group_data, make_bot, send_command
+from tldr_bot import ask as ask_module
+from tldr_bot.ask import (
+    AgentClient,
+    AgentError,
+    AskAnswer,
+    AskCommand,
+    Source,
+    format_answer,
+    parse_ask_command,
+    split_model,
+)
+from tldr_bot.llm import STATUS_URL, LLMClient, LLMError, ModelInfo, redact
+
+PY = Source("Python", "https://www.python.org/downloads/")
+
+
+class FakeAgent:
+    def __init__(self, error=None, search=True):
+        self.questions = []
+        self.error = error
+        self.search = search
+        self.gate: asyncio.Event | None = None  # set to make asks hang until it's set
+
+    async def ask(self, question, model):
+        self.questions.append((question, model))
+        if self.gate is not None:
+            await self.gate.wait()
+        if self.error:
+            raise self.error
+        return AskAnswer("Python 3.15 is out.", (PY,), self.search, model)
+
+
+def ask_bot(**kwargs):
+    bot = make_bot()
+    bot.agent = FakeAgent(**kwargs)
+    return bot
+
+
+def count_model_lookups(bot):
+    """Count the bot's /models requests."""
+    calls = []
+    original = bot.llm.available_models
+
+    async def available_models():
+        calls.append(1)
+        return await original()
+
+    bot.llm.available_models = available_models
+    return calls
+
+
+# --- parsing --------------------------------------------------------------------
+
+@pytest.mark.parametrize("text, expected", [
+    ("/ask", AskCommand()),
+    ("/ask   ", AskCommand()),
+    ("/ask what is new?", AskCommand("what is new?")),
+    ("  /ask  glm-5.3 what\nis new? ", AskCommand("glm-5.3 what\nis new?")),
+    ("/asking questions", None),
+    ("ask what", None),
+])
+def test_parse_ask_command(text, expected):
+    assert parse_ask_command(text) == expected
+
+
+SLUGS = ["deepseek", "glm-5.3", "kimi-k3"]
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("glm-5.3 what is new?", ("glm-5.3", "what is new?")),
+    ("GLM-5.3 what is new?", ("glm-5.3", "what is new?")),
+    ("kimi-k3\nwhat is new?", ("kimi-k3", "what is new?")),
+    # Looks like a slug, but no model is called that, so it's part of the question.
+    ("gpt-5 vs claude, which is better?", (None, "gpt-5 vs claude, which is better?")),
+    ("deepseekR1 vs deepseek?", (None, "deepseekR1 vs deepseek?")),
+    # A slug alone is a one-word question.
+    ("deepseek", (None, "deepseek")),
+])
+def test_split_model(text, expected):
+    assert split_model(text, SLUGS) == expected
+
+
+# --- formatting -----------------------------------------------------------------
+
+def test_format_answer_lists_sources_and_notes():
+    answer = AskAnswer("It's 3.15.", (PY, Source("Wiki", "https://en.wikipedia.org/wiki/Python_(language)")), True, "agentic")
+    assert format_answer(answer, None) == (
+        "It's 3.15.\n\nSources:\n- https://www.python.org/downloads/\n- https://en.wikipedia.org/wiki/Python_(language)"
+    )
+    assert format_answer(AskAnswer("Hi.", (), True, "glm"), "glm") == "Hi.\n\n(using glm)"
+    assert format_answer(AskAnswer("Hi.", (), False, "glm"), None).endswith("(web search isn't set up, so I could only read pages)")
+
+
+# --- agent client ---------------------------------------------------------------
+
+def client(handler):
+    return AgentClient("http://agent:8787", transport=httpx.MockTransport(handler))
+
+
+async def test_agent_client_sends_only_the_question_and_model():
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json={
+            "answer": " Ahoj. ",
+            "sources": [{"title": "P", "url": "https://p.example/"}, {"url": "javascript:alert(1)"}, "junk", {"title": "no url"}],
+            "search": False,
+            "model": "glm",
+        })
+
+    answer = await client(handler).ask("Kolik je hodin?", "glm")
+    assert answer == AskAnswer("Ahoj.", (Source("P", "https://p.example/"),), False, "glm")
+    assert requests[0].url == "http://agent:8787/ask"
+    assert json.loads(requests[0].content) == {"question": "Kolik je hodin?", "model": "glm"}
+
+
+@pytest.mark.parametrize("response, code", [
+    (httpx.Response(422, json={"error": "tools_unsupported"}), "tools_unsupported"),
+    (httpx.Response(504, json={"error": "timeout"}), "timeout"),
+    (httpx.Response(429, json={"error": "busy"}), "busy"),
+    (httpx.Response(502, json={"error": "model_error"}), "failed"),
+    (httpx.Response(200, json={"answer": ""}), "failed"),
+    (httpx.Response(200, text="not json"), "failed"),
+])
+async def test_agent_client_errors(response, code):
+    with pytest.raises(AgentError) as e:
+        await client(lambda request: response).ask("q", "m")
+    assert e.value.code == code
+
+
+@pytest.mark.parametrize("exception, code", [
+    (httpx.ConnectError("no route"), "unavailable"),
+    (httpx.ReadTimeout("slow"), "timeout"),
+])
+async def test_agent_client_transport_errors(exception, code):
+    def handler(request):
+        raise exception
+
+    with pytest.raises(AgentError) as e:
+        await client(handler).ask("q", "m")
+    assert e.value.code == code
+
+
+# --- the command ----------------------------------------------------------------
+
+async def test_ask_replies_with_the_answer_and_sources_in_markdown():
+    bot = ask_bot()
+    reply = await send_command(bot, "/ask jaká je nejnovější verze Pythonu?", 1)
+    assert reply == "Python 3.15 is out.\n\nSources:\n- https://www.python.org/downloads/"
+    assert bot.signal.sent[-1][2]["markdown"] is True
+    # Only the question, with the default model, and the command isn't stored as chat.
+    assert bot.agent.questions == [("jaká je nejnovější verze Pythonu?", "agentic")]
+    assert bot.store.last_before(GROUP, 100, 100) == []
+
+
+async def test_ask_with_a_slug_uses_that_model_and_says_so():
+    bot = ask_bot()
+    reply = await send_command(bot, "/ASK GLM-5.3 what is new?", 1)
+    assert bot.agent.questions == [("what is new?", "glm-5.3")]
+    assert reply.endswith("(using glm-5.3)")
+
+
+async def test_ask_never_picks_a_model_the_agent_would_reject():
+    bot = ask_bot()
+
+    async def available_models():
+        return [ModelInfo("odd!"), ModelInfo("x" * 101)]
+
+    bot.llm.available_models = available_models
+    await send_command(bot, "/ask odd! hi", 1)
+    bot._last_ask.clear()  # past the cooldown
+    await send_command(bot, f"/ask {'x' * 101} hi", 2)
+    assert [model for _, model in bot.agent.questions] == ["agentic", "agentic"]
+
+
+async def test_ask_reads_an_unknown_first_word_as_part_of_the_question():
+    bot = ask_bot()
+    await send_command(bot, "/ask python 3.15 changes?", 1)
+    assert bot.agent.questions == [("python 3.15 changes?", "agentic")]
+
+
+async def test_ask_uses_the_default_model_without_the_model_list():
+    bot = ask_bot()
+
+    async def fail():
+        raise LLMError("down")
+
+    bot.llm.available_models = fail
+    reply = await send_command(bot, "/ask glm-5.3 what is new?", 1)
+    assert bot.agent.questions == [("glm-5.3 what is new?", "agentic")]
+    assert "using" not in reply
+
+
+@pytest.mark.parametrize("agent, text, expected", [
+    (None, "/ask q", "isn't set up"),
+    (FakeAgent(), "/ask", "Usage: /ask"),
+    (FakeAgent(), "/ask " + "x" * 1001, "too long"),
+    (FakeAgent(AgentError("unavailable", "refused")), "/ask q", "unavailable"),
+    (FakeAgent(AgentError("tools_unsupported", "400")), "/ask glm-5.3 q?", "glm-5.3 can't use tools, try another model."),
+    (FakeAgent(AgentError("timeout", "slow")), "/ask q", "took too long"),
+    (FakeAgent(AgentError("failed", "502")), "/ask q", "couldn't get an answer from agentic"),
+])
+async def test_ask_failures_are_explained(agent, text, expected):
+    bot = make_bot()
+    bot.agent = agent
+    assert expected in await send_command(bot, text, 1)
+
+
+async def test_ask_mentions_missing_search():
+    bot = ask_bot(search=False)
+    assert "web search isn't set up" in await send_command(bot, "/ask q", 1)
+
+
+async def test_ask_times_out(monkeypatch):
+    monkeypatch.setattr(ask_module, "ASK_TIMEOUT", 0.05)
+    bot = ask_bot()
+    bot.agent.gate = asyncio.Event()
+    typing = []
+
+    async def set_typing(group_id, on):
+        typing.append(on)
+
+    bot.signal.set_typing = set_typing
+    assert "took too long" in await send_command(bot, "/ask q", 1)
+    assert typing == [True, False]
+
+
+async def test_ask_has_a_per_sender_cooldown():
+    bot = ask_bot()
+    await send_command(bot, "/ask one", 1)
+    assert "try again later" in await send_command(bot, "/ask two", 2)
+    bot.handle(envelope(group_data("/ask three", ts=3), name="Bob", uuid="uuid-bob"))
+    for task in list(bot._tasks):
+        await task
+    assert [q for q, _ in bot.agent.questions] == ["one", "three"]
+
+
+async def test_ask_answers_one_question_at_a_time():
+    bot = ask_bot()
+    bot.agent.gate = asyncio.Event()
+    bot.handle(envelope(group_data("/ask first", ts=1)))
+    await asyncio.sleep(0.01)
+    bot.handle(envelope(group_data("/ask second", ts=2), name="Bob", uuid="uuid-bob"))
+    await asyncio.sleep(0.01)
+    assert "researching another question" in bot.signal.sent[-1][1]
+    bot.agent.gate.set()
+    for task in list(bot._tasks):
+        await task
+    assert [q for q, _ in bot.agent.questions] == ["first"]
+
+
+async def test_ask_shares_the_per_model_guard_and_a_busy_model_costs_no_cooldown():
+    bot = ask_bot()
+    bot._busy_models.add("agentic")  # a /tldr or /prompt running on it
+    assert "still working on another request with agentic" in await send_command(bot, "/ask q", 1)
+    bot._busy_models.clear()
+    assert "Python 3.15" in await send_command(bot, "/ask q", 2)
+
+
+async def test_a_sender_on_cooldown_costs_no_model_lookup():
+    bot = ask_bot()
+    lookups = count_model_lookups(bot)
+    await send_command(bot, "/ask glm-5.3 one?", 1)
+    assert "try again later" in await send_command(bot, "/ask glm-5.3 two?", 2)
+    assert len(lookups) == 1 and len(bot.agent.questions) == 1
+
+
+async def test_a_busy_bot_or_model_costs_no_model_lookup():
+    bot = ask_bot()
+    lookups = count_model_lookups(bot)
+    bot._asks_running = 1
+    assert "researching another question" in await send_command(bot, "/ask glm-5.3 q?", 1)
+    bot._asks_running = 0
+    bot._busy_models.add("glm-5.3")
+    assert "still working on another request with glm-5.3" in await send_command(bot, "/ask GLM-5.3 q?", 2)
+    bot._busy_models = {"agentic"}
+    assert "still working on another request with agentic" in await send_command(bot, "/ask q?", 3)
+    assert lookups == [] and bot.agent.questions == []
+
+
+async def test_a_model_busy_after_the_lookup_gives_the_turn_back():
+    bot = ask_bot()
+    bot._busy_models.add("agentic")
+    # "python" might have been a free model, so this one needs the lookup to find out it isn't.
+    assert "still working on another request with agentic" in await send_command(bot, "/ask python news?", 1)
+    bot._busy_models.clear()
+    assert "Python 3.15" in await send_command(bot, "/ask python news?", 2)
+
+
+async def test_the_deadline_covers_the_model_lookup(monkeypatch):
+    monkeypatch.setattr(ask_module, "ASK_TIMEOUT", 0.05)
+    bot = ask_bot()
+
+    async def slow():
+        await asyncio.sleep(1)
+        return []
+
+    bot.llm.available_models = slow
+    assert "took too long" in await send_command(bot, "/ask glm-5.3 q?", 1)
+    assert bot.agent.questions == []
+
+
+async def test_model_list_skips_entries_without_a_string_id():
+    llm = LLMClient("http://llm/v1", "sk-test", 10)
+    llm._http._transport = httpx.MockTransport(lambda r: httpx.Response(200, json={"data": [
+        {"id": None}, {"id": 42}, "junk", {}, {"id": "glm-5.3"},
+    ]}))
+    llm._status_http._transport = httpx.MockTransport(lambda r: httpx.Response(200, json=[]))
+    assert [m.slug for m in await llm.available_models()] == ["glm-5.3"]
+
+
+async def test_a_model_list_error_body_is_logged_redacted(caplog):
+    bot = ask_bot()
+    llm = LLMClient("http://llm/v1", "sk-test", 10)
+    fake_key = "-".join(["sk", "fake" * 5])  # built at runtime, so secret scanners skip it
+    body = f'{{"error": "Invalid key {fake_key}", "headers": {{"Authorization": "Bearer abc.def"}}}} ' + "x" * 500
+    llm._http._transport = httpx.MockTransport(lambda r: httpx.Response(401, text=body))
+    bot.llm = llm
+    await send_command(bot, "/ask glm-5.3 q?", 1)
+    logged = caplog.text
+    assert "HTTP 401" in logged
+    assert fake_key not in logged and "abc.def" not in logged and "x" * 120 not in logged
+    assert bot.agent.questions == [("glm-5.3 q?", "agentic")]
+
+
+def test_redact():
+    assert redact("api_key=hunter2hunter2 and token: 'abc'") == "api_key=[redacted] and token: '[redacted]'"
+    assert "eyJhbGciOi" not in redact("Authorization: Bearer eyJhbGciOi")
+    assert len(redact("y" * 500)) <= 101
