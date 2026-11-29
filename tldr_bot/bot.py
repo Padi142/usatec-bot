@@ -351,7 +351,6 @@ class TldrBot:
         stickers: Stickers | None = None,  # None means stickers get no reactions
         github: GitHubClient | None = None,  # None means no /feature and no announcements
         sticker_packs: StickerPackUploader | None = None,  # None means /sticker is disabled
-        sleep_clock: Callable[[], datetime] = _now,
         sleep_random: Callable[[], float] = random.random,
     ):
         self.cfg = cfg
@@ -362,7 +361,6 @@ class TldrBot:
         self.cat_gen = cat_gen
         self.stickers = stickers
         self.github = github
-        self._sleep_clock = sleep_clock
         self._sleep_random = sleep_random
         self._last_feature: dict[str, float] = {}  # sender id -> monotonic time of their last /feature
         self.sticker_packs = sticker_packs
@@ -805,12 +803,14 @@ class TldrBot:
 
     def _queue_sleep_reply(self, msg: GroupMessage) -> None:
         """Occasionally tell authors of ordinary late-night messages to go to sleep."""
-        body = msg.body or ""
+        body = (msg.body or "").strip()
         if not body or body.startswith("/"):
             return
         if self.cfg.signal_number in (msg.sender_id, msg.sender_number):
             return
-        if not is_late_night(self._sleep_clock()) or self._sleep_random() >= SLEEP_REPLY_PROBABILITY:
+        # When it was sent, not when it arrived: a message can be delivered late.
+        sent_at = datetime.fromtimestamp(msg.timestamp / 1000, LOCAL_TZ)
+        if not is_late_night(sent_at) or self._sleep_random() >= SLEEP_REPLY_PROBABILITY:
             return
         self._spawn(self.run_sleep_reply(msg))
 

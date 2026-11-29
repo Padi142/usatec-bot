@@ -902,46 +902,56 @@ async def test_llm_prompt_sends_only_the_text():
     assert await llm.prompt("hi", "m") == "hello"
 
 
+AT_3AM = round(datetime(2026, 6, 5, 3, 0, tzinfo=LOCAL_TZ).timestamp() * 1000)
+
+
 async def test_late_night_reply_quotes_the_message_and_keeps_the_reaction():
     bot = make_bot()
-    bot._sleep_clock = lambda: datetime(2026, 6, 5, 3, 0, tzinfo=LOCAL_TZ)
     bot._sleep_random = lambda: SLEEP_REPLY_PROBABILITY - 0.001
     bot.llm.reaction_choice = Choice("🍺", 0.9)
 
-    bot.handle(envelope(group_data("jdeme na pivo?", ts=1234)))
+    bot.handle(envelope(group_data("jdeme na pivo?", ts=AT_3AM)))
     await finish_tasks(bot)
 
     assert bot.signal.sent == [(GROUP, SLEEP_REPLY_TEXT, {
-        "quote_timestamp": 1234,
+        "quote_timestamp": AT_3AM,
         "quote_author": "+420111",
         "quote_text": "jdeme na pivo?",
         "attachments": None,
         "sticker": None,
     })]
-    assert bot.signal.reactions == [(GROUP, "🍺", "+420111", 1234)]
+    assert bot.signal.reactions == [(GROUP, "🍺", "+420111", AT_3AM)]
 
 
 async def test_late_night_probability_threshold_does_not_reply():
     bot = make_bot()
-    bot._sleep_clock = lambda: datetime(2026, 6, 5, 5, 59, tzinfo=LOCAL_TZ)
     bot._sleep_random = lambda: SLEEP_REPLY_PROBABILITY
 
-    bot.handle(envelope(group_data("hello", ts=1)))
+    bot.handle(envelope(group_data("hello", ts=AT_3AM)))
     await finish_tasks(bot)
 
     assert bot.signal.sent == []
 
 
-@pytest.mark.parametrize("text", ["/unknown", "/tldr 0", "/model"])
-async def test_commands_never_trigger_late_night_reply(text):
+async def test_late_night_uses_when_the_message_was_sent():
     bot = make_bot()
-    bot._sleep_clock = lambda: datetime(2026, 6, 5, 3, 0, tzinfo=LOCAL_TZ)
+    bot._sleep_random = lambda: 0.0
+    before_2am = round(datetime(2026, 6, 5, 1, 59, tzinfo=LOCAL_TZ).timestamp() * 1000)
 
+    bot.handle(envelope(group_data("still up", ts=before_2am)))
+    await finish_tasks(bot)
+
+    assert bot.signal.sent == []
+
+
+@pytest.mark.parametrize("text", ["/unknown", "/tldr 0", "/model", "   "])
+async def test_commands_and_blank_messages_never_trigger_late_night_reply(text):
+    bot = make_bot()
     def unexpected_roll():
         raise AssertionError("commands must not reach the probability gate")
 
     bot._sleep_random = unexpected_roll
-    bot.handle(envelope(group_data(text, ts=1)))
+    bot.handle(envelope(group_data(text, ts=AT_3AM)))
     await finish_tasks(bot)
 
     assert all(reply != SLEEP_REPLY_TEXT for _, reply, _ in bot.signal.sent)
@@ -949,13 +959,11 @@ async def test_commands_never_trigger_late_night_reply(text):
 
 async def test_own_message_never_triggers_late_night_reply():
     bot = make_bot()
-    bot._sleep_clock = lambda: datetime(2026, 6, 5, 3, 0, tzinfo=LOCAL_TZ)
-
     def unexpected_roll():
         raise AssertionError("own messages must not reach the probability gate")
 
     bot._sleep_random = unexpected_roll
-    payload = envelope(group_data("from my phone", ts=1), sync=True)
+    payload = envelope(group_data("from my phone", ts=AT_3AM), sync=True)
     payload["envelope"]["sourceNumber"] = bot.cfg.signal_number
     bot.handle(payload)
     await finish_tasks(bot)
