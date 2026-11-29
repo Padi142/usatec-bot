@@ -546,7 +546,9 @@ class TldrBot:
         text: str,
         attachments: list[tuple[str, bytes]] | None = None,
         sticker: Sticker | None = None,
+        markdown: bool = True,
     ) -> None:
+        """Reply to a group message, quoting it. markdown=False sends text verbatim."""
         timestamp = await self.signal.send_group(
             to.group_id,
             text,
@@ -555,6 +557,7 @@ class TldrBot:
             quote_text=to.text,
             attachments=attachments,
             sticker=sticker,
+            markdown=markdown,
         )
         if timestamp is None:
             return
@@ -930,12 +933,13 @@ class TldrBot:
 
     async def run_react_command(self, msg: GroupMessage | DirectMessage, command: ReactCommand) -> None:
         try:
+            # Verbatim: the rules' topics are whatever people typed.
             text = self._react_command_reply(command)
             match msg:
                 case GroupMessage():
-                    await self.reply(msg, text)
+                    await self.reply(msg, text, markdown=False)
                 case DirectMessage():
-                    await self.signal.send_direct(msg.sender_number or msg.sender_id, text)
+                    await self.signal.send_direct(msg.sender_number or msg.sender_id, text, markdown=False)
         except Exception:
             log.exception("/react failed")
 
