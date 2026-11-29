@@ -11,7 +11,9 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from .cats import GRID_LAYOUTS, CatClient, CatError, CatGenClient
+from .commands import normalize_command
 from .config import Config
+from .courses import CourseClient, CourseCommand, CourseError, parse_course_command
 from .embeds import EmbedClient, PostLink, find_post_links
 from .features import (
     COOLDOWN_SECONDS,
@@ -141,6 +143,9 @@ EMBED_DEADLINE = 90.0
 
 # Attachments /sticker downloads at most. Signal allows 100 MB.
 MAX_STICKER_SOURCE_BYTES = 25 * 1024 * 1024
+
+MAX_COURSE_ABBREVIATION_CHARS = 20
+MAX_COURSE_NAMES = 10
 
 STICKER_USAGE = (
     "Reply to an image with /sticker or /sticker 😺 to add it to the sticker pack.\n"
@@ -364,6 +369,7 @@ class TldrBot:
         sticker_packs: StickerPackUploader | None = None,  # None means /sticker is disabled
         sleep_random: Callable[[], float] = random.random,
         embeds: EmbedClient | None = None,  # None means links to posts aren't embedded
+        courses: CourseClient | None = None,
     ):
         self.cfg = cfg
         self.store = store
@@ -383,6 +389,7 @@ class TldrBot:
         # The texts of recent embed replies, oldest first, so they never get embedded themselves.
         self._embed_texts: dict[tuple[str, str], None] = {}  # (group id, text) of recent embeds
         self._pending_embeds = 0
+        self.courses = courses or CourseClient()
         self._tasks: set[asyncio.Task] = set()
         # Pack edits read the pack and upload a new one, so they take turns.
         self._sticker_lock = asyncio.Lock()
@@ -483,6 +490,13 @@ class TldrBot:
             log.debug("Ignoring message from non-allowed group %s", event.group_id)
             return
 
+        if isinstance(event, GroupMessage):
+            # Normalize once for every parser. Render mentions first so their offsets stay valid.
+            command_text = normalize_command(event.text)
+            command_body = normalize_command(
+                render_mentions(event.body or "", event.mentions, self.store.display_name)
+            )
+
         match event:
             case GroupDelete():
                 self.store.delete(event.group_id, event.sender_id, event.target_timestamp)
@@ -490,32 +504,29 @@ class TldrBot:
                 # Only the text changes: a picture description stays with the message.
                 text = render_mentions(event.text, event.mentions, self.store.display_name)
                 self.store.edit(event.group_id, event.sender_id, event.target_timestamp, text)
-            case GroupMessage() if is_macka_command(event.text):
+            case GroupMessage() if is_macka_command(command_text):
                 log.info("/macka from %s in group %s", event.sender_name, event.group_id)
                 self._spawn(self.run_macka(event))
-            case GroupMessage() if (gen := parse_macka_gen(event.text)) is not None:
+            case GroupMessage() if (gen := parse_macka_gen(command_text)) is not None:
                 log.info("/mackagen from %s in group %s", event.sender_name, event.group_id)
                 self._spawn(self.run_macka_gen(event, gen))
-            case GroupMessage() if (model_command := parse_model_command(event.text)) is not None:
+            case GroupMessage() if (course_command := parse_course_command(command_body)) is not None:
+                log.info("/předmět from %s in group %s", event.sender_name, event.group_id)
+                self._spawn(self.run_course(event, course_command))
+            case GroupMessage() if (model_command := parse_model_command(command_text)) is not None:
                 log.info("/model from %s in group %s", event.sender_name, event.group_id)
                 self._spawn(self.run_model(event, model_command))
             # The body, so that a /prompt sent as a reply still counts as one.
-            case GroupMessage() if (prompt_command := parse_prompt_command(
-                render_mentions(event.body or "", event.mentions, self.store.display_name)
-            )) is not None:
+            case GroupMessage() if (prompt_command := parse_prompt_command(command_body)) is not None:
                 log.info("/prompt from %s in group %s", event.sender_name, event.group_id)
                 self._spawn(self.run_prompt(event, prompt_command))
-            case GroupMessage() if (sticker_command := parse_sticker_command(
-                render_mentions(event.body or "", event.mentions, self.store.display_name)
-            )) is not None:
+            case GroupMessage() if (sticker_command := parse_sticker_command(command_body)) is not None:
                 log.info("/sticker from %s in group %s", event.sender_name, event.group_id)
                 self._spawn(self.run_sticker(event, sticker_command))
-            case GroupMessage() if (feature_command := parse_feature_command(
-                render_mentions(event.body or "", event.mentions, self.store.display_name)
-            )) is not None:
+            case GroupMessage() if (feature_command := parse_feature_command(command_body)) is not None:
                 log.info("/feature from %s in group %s", event.sender_name, event.group_id)
                 self._spawn(self.run_feature(event, feature_command))
-            case GroupMessage() if (react_command := parse_react_command(event.text)) is not None:
+            case GroupMessage() if (react_command := parse_react_command(command_text)) is not None:
                 log.info("/react from %s in group %s", event.sender_name, event.group_id)
                 self._spawn(self.run_react_command(event, react_command))
             case GroupMessage():
@@ -527,7 +538,7 @@ class TldrBot:
                         event.group_id, event.timestamp, event.sticker.pack_id, event.sticker.sticker_id,
                     )
                 # The body, so a /tldr sent as a reply or with a picture still counts as one.
-                command = parse_command(event.body or "")
+                command = parse_command(command_body)
                 if command is None:
                     text = render_mentions(event.text, event.mentions, self.store.display_name)
                     message = ChatMessage(event.group_id, event.sender_id, event.sender_name, event.timestamp, text)
@@ -546,7 +557,7 @@ class TldrBot:
         Anyone can message the bot's number, but rules are fed to the LLM on every
         group message, so strangers get no way in and no reply.
         """
-        command = parse_react_command(msg.text)
+        command = parse_react_command(normalize_command(msg.text))
         if command is None:
             return
         if self.store.display_name(msg.sender_id) is None:
@@ -671,6 +682,33 @@ class TldrBot:
             log.exception("Embedding %s%s failed", link.platform, link.path)
         finally:
             self._pending_embeds -= 1
+
+    async def run_course(self, msg: GroupMessage, command: CourseCommand) -> None:
+        try:
+            await self._run_course(msg, command)
+        except Exception:
+            log.exception("/předmět failed")
+
+    async def _run_course(self, msg: GroupMessage, command: CourseCommand) -> None:
+        if command.abbreviation is None:
+            await self.reply(msg, "Usage: /předmět <ZKRATKA>, for example /předmět IZP")
+            return
+        try:
+            names = await self.courses.lookup(command.abbreviation)
+        except CourseError as e:
+            log.error("Course lookup failed: %s", e)
+            await self.reply(msg, "Sorry, I couldn't fetch the FIT VUT course list right now.")
+            return
+        if names is None:
+            abbreviation = command.abbreviation
+            if len(abbreviation) > MAX_COURSE_ABBREVIATION_CHARS:
+                abbreviation = abbreviation[: MAX_COURSE_ABBREVIATION_CHARS - 1] + "…"
+            await self.reply(msg, f"I don't know a FIT VUT course abbreviated {abbreviation}.")
+            return
+        listing = "; ".join(names[:MAX_COURSE_NAMES])
+        if len(names) > MAX_COURSE_NAMES:
+            listing += "; …"
+        await self.reply(msg, f"{command.abbreviation.upper()}: {listing}")
 
     async def run_feature(self, msg: GroupMessage, command: FeatureCommand) -> None:
         try:

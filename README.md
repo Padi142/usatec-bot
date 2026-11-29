@@ -65,6 +65,10 @@ and "What's new": bold, italic, strikethrough, `code`, code blocks, `||spoilers|
 bullets and links) into Signal's own text styles. Everything else is sent as written, so what
 people typed is never restyled.
 
+`/předmět <ZKRATKA>` replies with the full name of a FIT VUT course, such as
+`/předmět IZP`. The [public course list](https://www.fit.vut.cz/study/courses/.cs) is cached
+for up to a day. All command names also work without diacritics, so `/predmet IZP` works too.
+
 `/macka` replies with a random cat picture from [kocicividea.cz](https://kocicividea.cz/).
 
 `/mackagen` generates a new cat with [nano-catana](https://research.kocicividea.cz/), using
