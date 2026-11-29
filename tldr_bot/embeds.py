@@ -85,6 +85,12 @@ class Post:
     text: str | None
     media: tuple[Media, ...] = ()
 
+    def __post_init__(self) -> None:
+        # Raised inside the provider's call, so bad provider data falls through to the next one.
+        for name in ("author", "text"):
+            if not isinstance(getattr(self, name), str | None):
+                raise TypeError(f"Post {name} isn't a string")
+
 
 @dataclass(frozen=True)
 class Embed:
@@ -198,7 +204,12 @@ def is_public_ip(ip: str) -> bool:
         return False
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
         address = address.ipv4_mapped
-    return address.is_global and not address.is_multicast
+    # is_global alone lets through some reserved and site-local IPv6 ranges, like 4000::1 and fec0::1.
+    return address.is_global and not (
+        address.is_multicast or address.is_reserved or address.is_private or address.is_loopback
+        or address.is_link_local or address.is_unspecified
+        or (isinstance(address, ipaddress.IPv6Address) and address.is_site_local)
+    )
 
 
 async def public_addresses(host: str, port: int) -> list[str]:
@@ -606,7 +617,8 @@ class EmbedClient:
             if len(files) > len(best):
                 best = files
             if (files or has_text(post)) and len(files) == len(media):
-                return Embed(text or format_post(post), files)
+                # A text-only answer doesn't throw away media an earlier provider got.
+                return Embed(text or format_post(post), files if len(files) >= len(best) else best)
             log.info("%s got %d of %d media for %s", provider.name, len(files), len(media), link.path)
         if text is None and not best:
             return None

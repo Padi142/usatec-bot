@@ -6,6 +6,8 @@ import httpcore
 import httpx
 import pytest
 
+from tldr_bot.signal_api import parse_event
+
 from tests.test_bot import GROUP, envelope, finish_tasks, group_data, make_bot
 from tldr_bot import bot as bot_module
 from tldr_bot import embeds
@@ -369,6 +371,8 @@ async def test_media_stops_at_the_total_budget(monkeypatch):
     ("::ffff:127.0.0.1", False),
     ("::ffff:10.0.0.1", False),
     ("ff02::1", False),
+    ("4000::1", False),  # reserved, though Python calls it global
+    ("fec0::1", False),  # site-local, though Python calls it global
 ])
 def test_is_public_ip(ip, public):
     assert is_public_ip(ip) is public
@@ -460,6 +464,33 @@ async def test_malformed_provider_data_falls_through():
         assert embed is not None and embed.text == "@jack\nfrom vx"
 
 
+async def test_non_string_post_text_falls_through():
+    def handler(request: httpx.Request):
+        if request.url.host == "api.fxtwitter.com":
+            return httpx.Response(200, json={"tweet": {"text": ["hello"]}})
+        return httpx.Response(200, json={"tweetID": "1", "text": "from vx", "user_screen_name": "jack"})
+
+    async with client(handler).embed(PostLink("x", "/jack/status/20")) as embed:
+        assert embed is not None and embed.text == "@jack\nfrom vx"
+
+
+async def test_a_text_only_fallback_keeps_media_already_downloaded():
+    def handler(request: httpx.Request):
+        if request.url.host == "api.fxtwitter.com":
+            return httpx.Response(200, json={"tweet": {"text": "hi", "media": {"all": [
+                {"type": "photo", "url": "https://pbs.twimg.com/ok.jpg"},
+                {"type": "photo", "url": "https://pbs.twimg.com/gone.jpg"},
+            ]}}})
+        if request.url.host == "api.vxtwitter.com":
+            return httpx.Response(200, json={"tweetID": "1", "text": "hi", "media_extended": []})
+        if request.url.path == "/ok.jpg":
+            return httpx.Response(200, content=JPEG, headers={"content-type": "image/jpeg"})
+        return httpx.Response(404)
+
+    async with client(handler).embed(PostLink("x", "/jack/status/20")) as embed:
+        assert embed is not None and embed.attachments() == [("image/jpeg", JPEG)]
+
+
 async def test_next_provider_supplies_media_the_first_couldnt():
     def handler(request: httpx.Request):
         if request.url.host == "api.fxtwitter.com":
@@ -539,9 +570,12 @@ async def test_bot_skips_its_own_account_and_its_own_embed_text():
     await finish_tasks(bot)
     [(_, reply, _)] = bot.signal.sent
     # The same text coming back, say relayed by another bot, isn't embedded again.
-    bot.handle(envelope(group_data(reply, ts=3, uuid="uuid-bob")))
+    bot.handle(envelope(group_data(reply, ts=3), uuid="uuid-bob"))
     await finish_tasks(bot)
     assert len(bot.signal.sent) == 1
+    # In another group, the same text is someone else's message.
+    elsewhere = parse_event(envelope(group_data(reply, ts=4, groupInfo={"groupId": "other", "type": "DELIVER"}), uuid="uuid-bob"))
+    assert not bot._is_own_message(elsewhere)
 
 
 async def test_bot_drops_embeds_past_the_queue_limit(monkeypatch):

@@ -6,13 +6,14 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "cryptography>=42",
-    "httpx>=0.27",
+    "httpx>=0.27,<0.29",
     "websockets>=13",
     "tzdata>=2024.1",
     "discord.py>=2.6,<3",
     "pillow>=11",
     "emoji>=2.14,<3",
-    "httpcore>=1",
+    # embeds.public_only_transport swaps a private attribute of httpcore's pool; recheck it before raising this.
+    "httpcore>=1,<1.1",
 ]
 
 [dependency-groups]

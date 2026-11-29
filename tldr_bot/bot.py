@@ -381,7 +381,7 @@ class TldrBot:
         # (group id, timestamp) of messages the bot sent, oldest first.
         self._own_messages: dict[tuple[str, int], None] = {}
         # The texts of recent embed replies, oldest first, so they never get embedded themselves.
-        self._embed_texts: dict[str, None] = {}
+        self._embed_texts: dict[tuple[str, str], None] = {}  # (group id, text) of recent embeds
         self._pending_embeds = 0
         self._tasks: set[asyncio.Task] = set()
         # Pack edits read the pack and upload a new one, so they take turns.
@@ -638,7 +638,7 @@ class TldrBot:
         return (
             own_account
             or (msg.group_id, msg.timestamp) in self._own_messages
-            or (msg.body or "") in self._embed_texts
+            or (msg.group_id, msg.body or "") in self._embed_texts
         )
 
     def _queue_embeds(self, msg: GroupMessage) -> None:
@@ -661,7 +661,7 @@ class TldrBot:
                 if embed is None:
                     log.info("No embed for %s%s", link.platform, link.path)
                     return
-                self._embed_texts[embed.text] = None
+                self._embed_texts[(msg.group_id, embed.text)] = None
                 while len(self._embed_texts) > MAX_OWN_MESSAGES:
                     del self._embed_texts[next(iter(self._embed_texts))]
                 await self.reply(msg, embed.text, attachments=embed.attachments() or None)
