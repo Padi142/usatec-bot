@@ -609,3 +609,44 @@ async def test_bot_never_sends_a_stale_embed(monkeypatch):
     await finish_tasks(bot)
     assert bot.signal.sent == []
     assert bot._pending_embeds == 0
+
+
+def instagram(oembed: httpx.Response):
+    """Every embed proxy has nothing, and Instagram's oEmbed answers with oembed."""
+    def handler(request: httpx.Request):
+        if request.url.path == "/api/v1/oembed/":
+            assert request.url.params["url"] == "https://www.instagram.com/reel/DgBGHZ3OLuN/"
+            return oembed
+        return page({"og:description": "Post not found"})
+    return handler
+
+
+@pytest.mark.parametrize(("oembed", "reply"), [
+    (
+        httpx.Response(400, json={
+            "message": "geoblock_required", "gating_type": "unappealable",
+            "title": "People under 18 can't see this content",
+        }),
+        "I can't show this Instagram post without logging in. Instagram says: People under 18 can't see this content",
+    ),
+    (httpx.Response(404, text="No Media Match"), "I can't show this Instagram post: it was deleted, or the account is private."),
+])
+async def test_bot_says_why_an_instagram_post_cant_be_shown(oembed, reply):
+    bot = make_bot()
+    bot.embeds = client(instagram(oembed))
+    bot.handle(envelope(group_data("https://www.instagram.com/reel/DgBGHZ3OLuN/", ts=1)))
+    await finish_tasks(bot)
+    assert [text for _, text, _ in bot.signal.sent] == [reply]
+
+
+@pytest.mark.parametrize("oembed", [
+    httpx.Response(400, json={"message": "something else"}),  # no gating notice
+    httpx.Response(400, text="not json"),
+    httpx.Response(500),
+])
+async def test_bot_stays_silent_when_instagram_doesnt_say_why(oembed):
+    bot = make_bot()
+    bot.embeds = client(instagram(oembed))
+    bot.handle(envelope(group_data("https://www.instagram.com/reel/DgBGHZ3OLuN/", ts=1)))
+    await finish_tasks(bot)
+    assert bot.signal.sent == []

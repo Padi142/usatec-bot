@@ -330,6 +330,14 @@ def og_post(meta: dict[str, list[str]], base_url: str) -> Post:
     )
 
 
+def instafix_post(meta: dict[str, list[str]], base_url: str) -> Post:
+    """InstaFix's pages, which answer a post it can't get with a "Post not found" page."""
+    post = og_post(meta, base_url)
+    if not post.media and (post.text or "").strip() == "Post not found":
+        raise EmbedError("InstaFix couldn't get the post")
+    return post
+
+
 _VXREDDIT_SITE_RE = re.compile(r"^(u/\S+ on r/\S+)")
 
 
@@ -518,7 +526,10 @@ PLATFORMS: dict[Platform, PlatformConfig] = {
     ),
     "instagram": PlatformConfig(
         # Both run InstaFix. Media URLs point back at them and redirect to Instagram's CDN.
-        (OgProvider("eeinstagram", "https://eeinstagram.com"), OgProvider("toinstagram", "https://toinstagram.com")),
+        (
+            OgProvider("eeinstagram", "https://eeinstagram.com", instafix_post),
+            OgProvider("toinstagram", "https://toinstagram.com", instafix_post),
+        ),
         frozenset({"cdninstagram.com", "fbcdn.net"}),
     ),
     "tiktok": PlatformConfig(
@@ -564,6 +575,7 @@ def format_post(post: Post) -> str:
 
 
 # Anything a provider's odd response can make a parser raise, besides our own errors.
+INSTAGRAM_OEMBED_URL = "https://www.instagram.com/api/v1/oembed/"
 _PROVIDER_ERRORS = (httpx.HTTPError, EmbedError, ValueError, TypeError, KeyError, IndexError, AttributeError)
 
 
@@ -594,6 +606,35 @@ class EmbedClient:
             except TimeoutError:
                 log.warning("Embedding %s%s took over %ss", link.platform, link.path, EMBED_TIMEOUT)
             yield embed
+
+    async def unavailable_reason(self, link: PostLink) -> str | None:
+        """Why a post that couldn't be embedded can't be, when the platform says: a reply, or None.
+
+        Only Instagram says, through its oEmbed API: age-restricted posts and limited accounts
+        come back as a 400 with a "gating" notice, deleted or private posts as a 404.
+        """
+        if link.platform != "instagram":
+            return None
+        url = f"{INSTAGRAM_OEMBED_URL}?url=https://www.instagram.com{link.path}"
+        try:
+            async with asyncio.timeout(REQUEST_TIMEOUT), self._http.stream("GET", url) as resp:
+                if resp.status_code == 404:
+                    return "I can't show this Instagram post: it was deleted, or the account is private."
+                if resp.status_code != 400 or resp.headers.get("content-encoding", "identity") not in ("", "identity"):
+                    return None
+                body = await _read_capped(resp, MAX_PAGE_BYTES)
+        except (httpx.HTTPError, TimeoutError) as e:
+            log.info("Instagram oEmbed failed for %s: %s", link.path, e)
+            return None
+        try:
+            notice = json.loads(body or b"")
+        except ValueError:
+            return None
+        title = notice.get("title") if isinstance(notice, dict) and notice.get("gating_type") else None
+        if not isinstance(title, str) or not title.strip():
+            return None
+        # Instagram's own words, like "People under 18 can't see this content".
+        return f"I can't show this Instagram post without logging in. Instagram says: {title.strip()[:200]}"
 
     async def _embed(self, link: PostLink, config: PlatformConfig, tmp: Path) -> Embed | None:
         """The text of the first provider that has it, with the media of the first whose media all downloaded.
