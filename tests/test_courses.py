@@ -10,6 +10,7 @@ from tldr_bot.courses import (
     COURSE_CACHE_SECONDS,
     COURSE_MAX_BYTES,
     CourseClient,
+    Course,
     CourseCommand,
     CourseError,
     MUNI_FACULTIES,
@@ -19,10 +20,15 @@ from tldr_bot.courses import (
 )
 
 COURSE_FIXTURE = (Path(__file__).parent / "fixtures" / "fit-courses.html").read_text()
+def fit(name: str, page: int) -> Course:
+    return Course(name, "FIT VUT", f"https://www.fit.vut.cz/study/course/{page}/.cs")
+
+
+# A course taught in both semesters keeps the first one's page.
 EXPECTED_COURSES = {
-    "izp": ("Základy programování", "Programování & principy systémů"),
-    "bpc-sit": ("Počítačové sítě",),
-    "ipk": ("Projektování počítačových systémů",),
+    "izp": (fit("Základy programování", 1), fit("Programování & principy systémů", 3)),
+    "bpc-sit": (fit("Počítačové sítě", 4),),
+    "ipk": (fit("Projektování počítačových systémů", 5),),
 }
 
 
@@ -85,7 +91,7 @@ async def test_course_client_caches_case_insensitively_and_refreshes_after_a_day
         assert calls == 1
 
         client._fetched_at -= COURSE_CACHE_SECONDS + 1
-        assert await client.lookup("IZP") == ("Nový název", "Programování & principy systémů")
+        assert [c.name for c in await client.lookup("IZP")] == ["Nový název", "Programování & principy systémů"]
         assert calls == 2
     finally:
         await client.close()
@@ -246,7 +252,8 @@ async def test_muni_asks_every_faculty_and_gets_past_the_challenge():
 
     client = muni_client(handler)
     assert await client.lookup("IB002") == (
-        "Algoritmy a datové struktury (MUNI FI)", "Něco jiného (MUNI PřF)",
+        Course("Algoritmy a datové struktury", "MUNI FI", "https://is.muni.cz/predmet/fi/IB002"),
+        Course("Něco jiného", "MUNI PřF", "https://is.muni.cz/predmet/sci/IB002"),
     )
     assert {path.split("/")[2] for path in seen} == set(MUNI_FACULTIES)
     # Cached, including for another spelling.
@@ -282,4 +289,52 @@ async def test_muni_failure_raises_and_isnt_cached():
         await client.lookup("IB002")
     with pytest.raises(CourseError):
         await client.lookup("IB002")
+    assert calls == 2 * 3 * len(MUNI_FACULTIES)  # three tries each
+
+
+async def test_muni_partial_failure_shows_what_it_found_but_isnt_cached():
+    calls = 0
+
+    def handler(request: httpx.Request):
+        nonlocal calls
+        calls += 1
+        if request.url.path == "/predmet/fi/IB002":
+            return muni_page("FI", "IB002", "Algoritmy")
+        if request.url.path.startswith("/predmet/sci/"):
+            return httpx.Response(503)  # every try
+        return httpx.Response(404)
+
+    client = muni_client(handler)
+    assert [c.name for c in await client.lookup("IB002")] == ["Algoritmy"]
+    # Nothing found, but one faculty failed: that's an error, not "no such course".
+    with pytest.raises(CourseError):
+        await client.lookup("NOPE1")
+    await client.lookup("IB002")
+    assert calls == 3 * (len(MUNI_FACULTIES) + 2)  # sci tries three times
+
+
+async def test_muni_ignores_a_page_for_another_code():
+    client = muni_client(lambda request: muni_page("FI", "IB999", "Jiný předmět"))
+    assert await client.lookup("IB002") is None
+
+
+async def test_muni_waiting_lookups_are_bounded_and_share_answers(monkeypatch):
+    monkeypatch.setattr(courses_module, "MUNI_MAX_PENDING_LOOKUPS", 2)
+    release = asyncio.Event()
+    calls = 0
+
+    async def handler(request: httpx.Request):
+        nonlocal calls
+        calls += 1
+        await release.wait()
+        return httpx.Response(404)
+
+    client = muni_client(handler)
+    lookups = [asyncio.create_task(client.lookup(code)) for code in ("A1", "A1", "A1", "B1", "C1")]
+    await asyncio.sleep(0)
+    release.set()
+    results = await asyncio.gather(*lookups, return_exceptions=True)
+    assert results[:4] == [None, None, None, None]
+    assert isinstance(results[4], CourseError)
+    # The repeated A1s shared the first one's requests.
     assert calls == 2 * len(MUNI_FACULTIES)

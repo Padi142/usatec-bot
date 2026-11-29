@@ -68,7 +68,7 @@ people typed is never restyled.
 `/předmět <ZKRATKA>` replies with the full name of a FIT VUT or MUNI course, such as
 `/předmět IZP` or `/předmět IB002`. The [FIT course list](https://www.fit.vut.cz/study/courses/.cs)
 is cached for up to a day. MUNI has no public list, so the bot asks each faculty's course page
-on [IS MU](https://is.muni.cz/predmety/) and caches each answer for a day. All command names also work without diacritics, so `/predmet IZP` works too.
+on [IS MU](https://is.muni.cz/predmety/) and caches each answer for a day. The reply links to each course's page. All command names also work without diacritics, so `/predmet IZP` works too.
 
 `/macka` replies with a random cat picture from [kocicividea.cz](https://kocicividea.cz/).
 

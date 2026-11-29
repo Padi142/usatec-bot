@@ -13,7 +13,7 @@ import httpx
 from .cats import GRID_LAYOUTS, CatClient, CatError, CatGenClient
 from .commands import normalize_command
 from .config import Config
-from .courses import CourseClient, CourseCommand, CourseError, MuniCourseClient, parse_course_command
+from .courses import Course, CourseClient, CourseCommand, CourseError, MuniCourseClient, parse_course_command
 from .embeds import EmbedClient, PostLink, find_post_links
 from .features import (
     COOLDOWN_SECONDS,
@@ -700,18 +700,17 @@ class TldrBot:
             self.muni_courses.lookup(command.abbreviation),
             return_exceptions=True,
         )
-        names: list[str] = []
+        courses: list[Course] = []
         failed = False
-        for found, label in ((fit, "FIT VUT"), (muni, None)):
+        for found in (fit, muni):
             if isinstance(found, CourseError):
                 log.error("Course lookup failed: %s", found)
                 failed = True
             elif isinstance(found, BaseException):
                 raise found
             elif found is not None:
-                # MUNI names already say their faculty.
-                names += [f"{name} ({label})" if label else name for name in found]
-        if not names:
+                courses += found
+        if not courses:
             if failed:
                 await self.reply(msg, "Sorry, I couldn't fetch the course lists right now.")
                 return
@@ -720,10 +719,12 @@ class TldrBot:
                 abbreviation = abbreviation[: MAX_COURSE_ABBREVIATION_CHARS - 1] + "…"
             await self.reply(msg, f"I don't know a FIT VUT or MUNI course abbreviated {abbreviation}.")
             return
-        listing = "; ".join(names[:MAX_COURSE_NAMES])
-        if len(names) > MAX_COURSE_NAMES:
-            listing += "; …"
-        await self.reply(msg, f"{command.abbreviation.upper()}: {listing}")
+        lines = [f"{command.abbreviation.upper()}:"]
+        for course in courses[:MAX_COURSE_NAMES]:
+            lines.append(f"• {course.name} ({course.school})" + (f"\n  {course.url}" if course.url else ""))
+        if len(courses) > MAX_COURSE_NAMES:
+            lines.append("• …")
+        await self.reply(msg, "\n".join(lines))
 
     async def run_feature(self, msg: GroupMessage, command: FeatureCommand) -> None:
         try:
