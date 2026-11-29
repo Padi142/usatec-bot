@@ -32,7 +32,7 @@ Rules:
 - Be concise. Skip greetings, filler and small talk unless that is all there was.
 - Only state what is in the transcript. Do not invent details.
 - Write in the language most of the conversation is written in.
-- Output plain text only. Signal does not render Markdown, so do not use #, ** or tables.
+- Keep formatting light: **bold** and *italic* are fine, but do not use headings or tables.
 """
 
 WHATS_NEW_PROMPT = """\
@@ -44,7 +44,7 @@ Rules:
 - Write a few short sentences or plain-text bullets about what changed for people using the bot in chat.
 - Skip internal refactoring, tests or chores unless that is all there was.
 - Do not include commit hashes, author names or pull request numbers.
-- Output plain text only. Signal does not render Markdown, so do not use #, **, backticks or tables.
+- Keep formatting light: plain text, with **bold** at most. Do not use headings or tables.
 """
 
 DESCRIBE_PROMPT = (

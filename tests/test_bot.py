@@ -676,6 +676,25 @@ async def test_send_group_with_attachment():
     assert bodies[0]["base64_attachments"] == ["data:image/jpeg;base64,SlBFRw=="]
 
 
+
+async def test_sends_text_verbatim_unless_told_it_is_markdown():
+    bodies = []
+
+    def handler(request: httpx.Request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(201, json={})
+
+    signal = SignalClient("http://signal", "+420999")
+    signal._http._transport = httpx.MockTransport(handler)
+    await signal.send_group(GROUP, "# Hi\n**a**", quote_timestamp=1, quote_author="+420111", quote_text="**q**", markdown=True)
+    await signal.send_group(GROUP, "**a**")
+    await signal.send_direct("+420111", "**a**")
+    assert [(b["message"], b["text_mode"]) for b in bodies] == [
+        ("**Hi**\n**a**", "styled"), ("**a**", "normal"), ("**a**", "normal"),
+    ]
+    assert bodies[0]["quote_message"] == "**q**"
+
+
 # --- end to end through the bot ----------------------------------------------
 
 class FakeSignal:
@@ -695,7 +714,7 @@ class FakeSignal:
             await data.wait()
         return data if len(data) <= max_bytes else None
 
-    async def send_direct(self, recipient, text):
+    async def send_direct(self, recipient, text, markdown=False):
         self.direct.append((recipient, text))
 
     async def send_reaction(self, group_id, emoji, target_author, timestamp):

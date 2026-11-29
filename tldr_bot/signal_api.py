@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 import httpx
 import websockets
 
+from .text_styles import markdown_to_styled
+
 log = logging.getLogger(__name__)
 
 MENTION_PLACEHOLDER = "￼"
@@ -237,6 +239,13 @@ def sent_timestamp(response: object) -> int | None:
         return None
 
 
+def _message(text: str, markdown: bool) -> dict[str, str]:
+    """The /v2/send fields for text. The mode is always set, so the server's default doesn't matter."""
+    if markdown:
+        return {"message": markdown_to_styled(text), "text_mode": "styled"}
+    return {"message": text, "text_mode": "normal"}
+
+
 class SignalClient:
     def __init__(self, base_url: str, number: str):
         self.base_url = base_url
@@ -280,15 +289,17 @@ class SignalClient:
         quote_text: str | None = None,
         attachments: list[tuple[str, bytes]] | None = None,
         sticker: Sticker | None = None,
+        markdown: bool = False,
     ) -> int | None:
         """Send a group message and return its timestamp. attachments are (content type, data) pairs.
 
-        A sticker has to be from a pack the account has installed.
+        A sticker has to be from a pack the account has installed. With markdown (for LLM output),
+        text's Markdown is shown as Signal text styles; by default text is sent exactly as written.
         """
         body: dict = {
             "number": self.number,
             "recipients": [to_rest_group_id(group_id)],
-            "message": text,
+            **_message(text, markdown),
         }
         if sticker:
             body["sticker"] = f"{sticker.pack_id}:{sticker.sticker_id}"
@@ -317,10 +328,10 @@ class SignalClient:
         )
         resp.raise_for_status()
 
-    async def send_direct(self, recipient: str, text: str) -> None:
-        """Send a direct message to a phone number or UUID."""
+    async def send_direct(self, recipient: str, text: str, markdown: bool = False) -> None:
+        """Send a direct message to a phone number or UUID. markdown works as in send_group."""
         resp = await self._http.post(
-            "/v2/send", json={"number": self.number, "recipients": [recipient], "message": text},
+            "/v2/send", json={"number": self.number, "recipients": [recipient], **_message(text, markdown)},
         )
         resp.raise_for_status()
 

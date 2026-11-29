@@ -58,7 +58,12 @@ bot is linked to your own account, use Note to Self for this.
 
 `/prompt <slug> <prompt>` sends a prompt to a chat model and replies with its answer. It takes the
 same slugs as `/model`, so embedding and decision models are rejected. Each model works on one
-request at a time, shared with `/tldr`. Signal doesn't render Markdown, so it shows up as plain text.
+request at a time, shared with `/tldr`.
+
+Signal doesn't render Markdown, so the bot turns the Markdown in LLM output (`/tldr`, `/prompt`
+and "What's new": bold, italic, strikethrough, `code`, code blocks, `||spoilers||`, headings,
+bullets and links) into Signal's own text styles. Everything else is sent as written, so what
+people typed is never restyled.
 
 `/macka` replies with a random cat picture from [kocicividea.cz](https://kocicividea.cz/).
 
