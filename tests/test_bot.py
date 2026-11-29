@@ -866,6 +866,7 @@ async def test_course_command_replies_with_names_using_either_command_spelling()
         "FIT: Dějiny a filozofie techniky; History and Philosophy of Technology"
     )
     assert bot.courses.calls == ["IZP", "izp", "fit"]
+    assert all(sent[2]["markdown"] is False for sent in bot.signal.sent)
 
 
 async def test_course_command_usage_and_unknown_abbreviation():
@@ -883,6 +884,19 @@ async def test_course_command_network_failure_is_friendly_and_logged(caplog):
         "Sorry, I couldn't fetch the FIT VUT course list right now."
     )
     assert "Course lookup failed: down" in caplog.text
+
+
+async def test_course_command_bounds_unknown_echoes_and_duplicate_listings():
+    bot = make_bot()
+    long_abbreviation = "X" * 100
+    assert await send_command(bot, f"/predmet {long_abbreviation}", 1) == (
+        f"I don't know a FIT VUT course abbreviated {'X' * 19}…."
+    )
+
+    bot.courses.courses["izp"] = tuple(f"Course {n}" for n in range(12))
+    assert await send_command(bot, "/předmět IZP", 2) == (
+        "IZP: " + "; ".join(f"Course {n}" for n in range(10)) + "; …"
+    )
 
 
 async def test_model_command_changes_default_and_tldr_can_override():
@@ -1118,6 +1132,15 @@ async def test_reactions_run_one_at_a_time_and_overflow_is_dropped():
     release.set()
     await finish_tasks(bot)
     assert peak == 1 and bot._pending_reactions == 0
+
+
+async def test_dispatch_normalizes_the_command_word_without_changing_arguments():
+    bot = make_bot()
+    bot.handle(envelope(group_data("/ŘEACT add 🦄 Příšerky a žáby 🐸", ts=1)))
+    await finish_tasks(bot)
+
+    assert bot.reaction_rules[-1] == ReactionRule("🦄", "Příšerky a žáby 🐸")
+    assert bot.signal.sent[-1][1] == "🦄 now reacts to: Příšerky a žáby 🐸"
 
 
 async def test_react_commands_edit_rules_that_survive_a_restart():

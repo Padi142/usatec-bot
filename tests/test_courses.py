@@ -4,9 +4,11 @@ from pathlib import Path
 import httpx
 import pytest
 
+from tldr_bot import courses as courses_module
 from tldr_bot.commands import normalize_command
 from tldr_bot.courses import (
     COURSE_CACHE_SECONDS,
+    COURSE_MAX_BYTES,
     CourseClient,
     CourseCommand,
     CourseError,
@@ -15,6 +17,11 @@ from tldr_bot.courses import (
 )
 
 COURSE_FIXTURE = (Path(__file__).parent / "fixtures" / "fit-courses.html").read_text()
+EXPECTED_COURSES = {
+    "izp": ("Základy programování", "Programování & principy systémů"),
+    "bpc-sit": ("Počítačové sítě",),
+    "ipk": ("Projektování počítačových systémů",),
+}
 
 
 @pytest.mark.parametrize(
@@ -34,9 +41,8 @@ def test_normalize_command_only_changes_the_command_word(text, expected):
 @pytest.mark.parametrize(
     "text, expected",
     [
-        ("/předmět IZP", CourseCommand("IZP")),
-        ("/PŘEDMĚT izp", CourseCommand("izp")),
         ("/predmet IZP", CourseCommand("IZP")),
+        ("/PREDMET izp", CourseCommand("izp")),
         ("/predmet", CourseCommand()),
         ("/predmet IZP extra", CourseCommand()),
         ("/predmetx IZP", None),
@@ -48,10 +54,16 @@ def test_parse_course_command(text, expected):
 
 
 def test_parse_course_html():
-    assert parse_course_html(COURSE_FIXTURE) == {
-        "izp": ("Základy programování", "Programování & principy systémů"),
-        "bpc-sit": ("Počítačové sítě",),
-    }
+    assert parse_course_html(COURSE_FIXTURE) == EXPECTED_COURSES
+
+
+def test_nested_tables_do_not_corrupt_course_rows():
+    nested_fixture = COURSE_FIXTURE.replace(
+        "      </tbody>",
+        """<tr><td><table id="list"><tr><td>Nested text</td><td>NESTED</td></tr></table></td></tr>
+      </tbody>""",
+    )
+    assert parse_course_html(nested_fixture) == EXPECTED_COURSES
 
 
 async def test_course_client_caches_case_insensitively_and_refreshes_after_a_day():
@@ -66,8 +78,8 @@ async def test_course_client_caches_case_insensitively_and_refreshes_after_a_day
     client = CourseClient()
     client._http._transport = httpx.MockTransport(handler)
     try:
-        assert await client.lookup("iZp") == ("Základy programování", "Programování & principy systémů")
-        assert await client.lookup("IZP") == ("Základy programování", "Programování & principy systémů")
+        assert await client.lookup("iZp") == EXPECTED_COURSES["izp"]
+        assert await client.lookup("IZP") == EXPECTED_COURSES["izp"]
         assert calls == 1
 
         client._fetched_at -= COURSE_CACHE_SECONDS + 1
@@ -89,23 +101,77 @@ async def test_concurrent_lookups_share_the_first_download():
     client._http._transport = httpx.MockTransport(handler)
     try:
         assert await asyncio.gather(client.lookup("IZP"), client.lookup("BPC-SIT")) == [
-            ("Základy programování", "Programování & principy systémů"),
-            ("Počítačové sítě",),
+            EXPECTED_COURSES["izp"],
+            EXPECTED_COURSES["bpc-sit"],
         ]
         assert calls == 1
     finally:
         await client.close()
 
 
-async def test_course_client_wraps_network_errors():
+async def test_ten_concurrent_lookups_share_a_failed_fetch_and_its_cooldown():
+    calls = 0
+
     def handler(request: httpx.Request):
+        nonlocal calls
+        calls += 1
         raise httpx.ConnectError("down", request=request)
 
     client = CourseClient()
     client._http._transport = httpx.MockTransport(handler)
     try:
-        with pytest.raises(CourseError, match="down"):
+        results = await asyncio.gather(*(client.lookup("IZP") for _ in range(10)), return_exceptions=True)
+        assert len(results) == 10 and all(isinstance(result, CourseError) for result in results)
+        assert calls == 1
+        with pytest.raises(CourseError, match="cooling down"):
             await client.lookup("IZP")
+        assert calls == 1
+    finally:
+        await client.close()
+
+
+async def test_expired_cache_is_served_after_a_failed_refresh_and_during_cooldown():
+    calls = 0
+    down = False
+
+    def handler(request: httpx.Request):
+        nonlocal calls
+        calls += 1
+        if down:
+            raise httpx.ConnectError("down", request=request)
+        return httpx.Response(200, text=COURSE_FIXTURE)
+
+    client = CourseClient()
+    client._http._transport = httpx.MockTransport(handler)
+    try:
+        original = await client.lookup("IZP")
+        down = True
+        client._fetched_at -= COURSE_CACHE_SECONDS + 1
+        assert await client.lookup("IZP") == original
+        assert await client.lookup("BPC-SIT") == EXPECTED_COURSES["bpc-sit"]
+        assert calls == 2
+    finally:
+        await client.close()
+
+
+async def test_suspiciously_small_refresh_is_rejected_in_favor_of_the_old_cache():
+    calls = 0
+
+    def handler(request: httpx.Request):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(200, text=COURSE_FIXTURE)
+        return httpx.Response(200, text='<table id="list"><tr><td>Počítačové sítě</td><td>BPC-SIT</td></tr></table>')
+
+    client = CourseClient()
+    client._http._transport = httpx.MockTransport(handler)
+    try:
+        await client.lookup("IZP")
+        client._fetched_at -= COURSE_CACHE_SECONDS + 1
+        assert await client.lookup("IZP") == EXPECTED_COURSES["izp"]
+        assert client._courses == EXPECTED_COURSES
+        assert calls == 2
     finally:
         await client.close()
 
@@ -115,6 +181,33 @@ async def test_course_client_rejects_a_page_without_course_rows():
     client._http._transport = httpx.MockTransport(lambda request: httpx.Response(200, text="<p>changed</p>"))
     try:
         with pytest.raises(CourseError, match="no courses"):
+            await client.lookup("IZP")
+    finally:
+        await client.close()
+
+
+async def test_course_download_is_bounded_by_its_total_timeout(monkeypatch):
+    async def handler(request: httpx.Request):
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(courses_module, "COURSE_FETCH_TIMEOUT_SECONDS", 0)
+    client = CourseClient()
+    client._http._transport = httpx.MockTransport(handler)
+    try:
+        with pytest.raises(CourseError, match="timed out"):
+            await client.lookup("IZP")
+    finally:
+        await client.close()
+
+
+async def test_course_download_has_a_byte_cap():
+    client = CourseClient()
+    client._http._transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, content=b"x" * (COURSE_MAX_BYTES + 1))
+    )
+    try:
+        with pytest.raises(CourseError, match="5 MiB"):
             await client.lookup("IZP")
     finally:
         await client.close()

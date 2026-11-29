@@ -144,6 +144,9 @@ EMBED_DEADLINE = 90.0
 # Attachments /sticker downloads at most. Signal allows 100 MB.
 MAX_STICKER_SOURCE_BYTES = 25 * 1024 * 1024
 
+MAX_COURSE_ABBREVIATION_CHARS = 20
+MAX_COURSE_NAMES = 10
+
 STICKER_USAGE = (
     "Reply to an image with /sticker or /sticker 😺 to add it to the sticker pack.\n"
     "/sticker list shows the pack's stickers and their numbers.\n"
@@ -208,7 +211,7 @@ def parse_command(text: str) -> TldrCommand | None:
 
     Any form can end with a model slug, which is used for that summary only.
     """
-    words = normalize_command(text).split()
+    words = text.split()
     if not words or words[0].lower() != "/tldr":
         return None
     args = words[1:]
@@ -257,7 +260,7 @@ def format_since(cutoff: datetime, now: datetime) -> str:
 
 
 def is_macka_command(text: str) -> bool:
-    return MACKA_RE.match(normalize_command(text)) is not None
+    return MACKA_RE.match(text) is not None
 
 
 @dataclass(frozen=True)
@@ -268,7 +271,7 @@ class MackaGenCommand:
 
 def parse_macka_gen(text: str) -> MackaGenCommand | None:
     """Parse "/mackagen [2x2|3x3|4x4|5x5] [prompt]". Returns None for other commands."""
-    m = MACKA_GEN_RE.match(normalize_command(text))
+    m = MACKA_GEN_RE.match(text)
     if not m:
         return None
     arg = m.group(1) or ""
@@ -288,7 +291,7 @@ def parse_model_command(text: str) -> ModelCommand | None:
 
     Anything but a single argument shows the list, which also explains the usage.
     """
-    words = normalize_command(text).split()
+    words = text.split()
     if not words or words[0].lower() != "/model":
         return None
     return ModelCommand(slug=words[1] if len(words) == 2 else None)
@@ -302,7 +305,7 @@ class PromptCommand:
 
 def parse_prompt_command(text: str) -> PromptCommand | None:
     """Parse "/prompt <slug> <prompt>". Returns None for other commands."""
-    m = PROMPT_RE.match(normalize_command(text))
+    m = PROMPT_RE.match(text)
     return PromptCommand(slug=m[1], prompt=m[2] or None) if m else None
 
 
@@ -487,6 +490,13 @@ class TldrBot:
             log.debug("Ignoring message from non-allowed group %s", event.group_id)
             return
 
+        if isinstance(event, GroupMessage):
+            # Normalize once for every parser. Render mentions first so their offsets stay valid.
+            command_text = normalize_command(event.text)
+            command_body = normalize_command(
+                render_mentions(event.body or "", event.mentions, self.store.display_name)
+            )
+
         match event:
             case GroupDelete():
                 self.store.delete(event.group_id, event.sender_id, event.target_timestamp)
@@ -494,35 +504,29 @@ class TldrBot:
                 # Only the text changes: a picture description stays with the message.
                 text = render_mentions(event.text, event.mentions, self.store.display_name)
                 self.store.edit(event.group_id, event.sender_id, event.target_timestamp, text)
-            case GroupMessage() if is_macka_command(event.text):
+            case GroupMessage() if is_macka_command(command_text):
                 log.info("/macka from %s in group %s", event.sender_name, event.group_id)
                 self._spawn(self.run_macka(event))
-            case GroupMessage() if (gen := parse_macka_gen(event.text)) is not None:
+            case GroupMessage() if (gen := parse_macka_gen(command_text)) is not None:
                 log.info("/mackagen from %s in group %s", event.sender_name, event.group_id)
                 self._spawn(self.run_macka_gen(event, gen))
-            case GroupMessage() if (course_command := parse_course_command(event.body or "")) is not None:
+            case GroupMessage() if (course_command := parse_course_command(command_body)) is not None:
                 log.info("/předmět from %s in group %s", event.sender_name, event.group_id)
                 self._spawn(self.run_course(event, course_command))
-            case GroupMessage() if (model_command := parse_model_command(event.text)) is not None:
+            case GroupMessage() if (model_command := parse_model_command(command_text)) is not None:
                 log.info("/model from %s in group %s", event.sender_name, event.group_id)
                 self._spawn(self.run_model(event, model_command))
             # The body, so that a /prompt sent as a reply still counts as one.
-            case GroupMessage() if (prompt_command := parse_prompt_command(
-                render_mentions(event.body or "", event.mentions, self.store.display_name)
-            )) is not None:
+            case GroupMessage() if (prompt_command := parse_prompt_command(command_body)) is not None:
                 log.info("/prompt from %s in group %s", event.sender_name, event.group_id)
                 self._spawn(self.run_prompt(event, prompt_command))
-            case GroupMessage() if (sticker_command := parse_sticker_command(
-                render_mentions(event.body or "", event.mentions, self.store.display_name)
-            )) is not None:
+            case GroupMessage() if (sticker_command := parse_sticker_command(command_body)) is not None:
                 log.info("/sticker from %s in group %s", event.sender_name, event.group_id)
                 self._spawn(self.run_sticker(event, sticker_command))
-            case GroupMessage() if (feature_command := parse_feature_command(
-                render_mentions(event.body or "", event.mentions, self.store.display_name)
-            )) is not None:
+            case GroupMessage() if (feature_command := parse_feature_command(command_body)) is not None:
                 log.info("/feature from %s in group %s", event.sender_name, event.group_id)
                 self._spawn(self.run_feature(event, feature_command))
-            case GroupMessage() if (react_command := parse_react_command(event.text)) is not None:
+            case GroupMessage() if (react_command := parse_react_command(command_text)) is not None:
                 log.info("/react from %s in group %s", event.sender_name, event.group_id)
                 self._spawn(self.run_react_command(event, react_command))
             case GroupMessage():
@@ -534,7 +538,7 @@ class TldrBot:
                         event.group_id, event.timestamp, event.sticker.pack_id, event.sticker.sticker_id,
                     )
                 # The body, so a /tldr sent as a reply or with a picture still counts as one.
-                command = parse_command(event.body or "")
+                command = parse_command(command_body)
                 if command is None:
                     text = render_mentions(event.text, event.mentions, self.store.display_name)
                     message = ChatMessage(event.group_id, event.sender_id, event.sender_name, event.timestamp, text)
@@ -553,7 +557,7 @@ class TldrBot:
         Anyone can message the bot's number, but rules are fed to the LLM on every
         group message, so strangers get no way in and no reply.
         """
-        command = parse_react_command(msg.text)
+        command = parse_react_command(normalize_command(msg.text))
         if command is None:
             return
         if self.store.display_name(msg.sender_id) is None:
@@ -696,9 +700,15 @@ class TldrBot:
             await self.reply(msg, "Sorry, I couldn't fetch the FIT VUT course list right now.")
             return
         if names is None:
-            await self.reply(msg, f"I don't know a FIT VUT course abbreviated {command.abbreviation}.")
+            abbreviation = command.abbreviation
+            if len(abbreviation) > MAX_COURSE_ABBREVIATION_CHARS:
+                abbreviation = abbreviation[: MAX_COURSE_ABBREVIATION_CHARS - 1] + "…"
+            await self.reply(msg, f"I don't know a FIT VUT course abbreviated {abbreviation}.")
             return
-        await self.reply(msg, f"{command.abbreviation.upper()}: {'; '.join(names)}")
+        listing = "; ".join(names[:MAX_COURSE_NAMES])
+        if len(names) > MAX_COURSE_NAMES:
+            listing += "; …"
+        await self.reply(msg, f"{command.abbreviation.upper()}: {listing}")
 
     async def run_feature(self, msg: GroupMessage, command: FeatureCommand) -> None:
         try:

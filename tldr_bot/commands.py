@@ -9,7 +9,7 @@ _COMMAND_RE = re.compile(r"^(\s*)(/\S+)(.*)$", re.DOTALL)
 def normalize_command(text: str) -> str:
     """Casefold the command word and remove its diacritics, leaving its arguments untouched.
 
-    Every text-command parser applies this before matching its command name. This makes
+    The dispatch boundary applies this before matching any command name. This makes
     ASCII spellings of accented commands work without changing case-sensitive arguments.
     """
     match = _COMMAND_RE.match(text)
