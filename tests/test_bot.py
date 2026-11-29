@@ -938,6 +938,7 @@ async def test_late_night_reply_quotes_the_message_and_keeps_the_reaction():
         "quote_text": "jdeme na pivo?",
         "attachments": None,
         "sticker": None,
+        "markdown": False,
     })]
     assert bot.signal.reactions == [(GROUP, "🍺", "+420111", AT_3AM)]
 
