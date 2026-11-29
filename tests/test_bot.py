@@ -38,7 +38,7 @@ from tldr_bot.bot import (
 from tldr_bot import bot as bot_module
 from tldr_bot.cats import CatClient, CatError, CatGenClient
 from tldr_bot.config import Config, normalize_group_id
-from tldr_bot.courses import CourseError
+from tldr_bot.courses import Course, CourseError
 from tldr_bot.features import (
     MAX_ANNOUNCED_COMMITS,
     MAX_TITLE_CHARS,
@@ -842,6 +842,7 @@ def make_bot(**overrides):
         cfg, MessageStore(":memory:", 1000), FakeSignal(), FakeLLM(), FakeCats(), FakeCatGen(),
         sleep_random=lambda: 1.0,
         courses=FakeCourses(),
+        muni_courses=FakeCourses(),
     )
 
 
@@ -853,20 +854,36 @@ async def send_command(bot, text, ts):
     return bot.signal.sent[-1][1]
 
 
-async def test_course_command_replies_with_names_using_either_command_spelling():
+IZP = Course("Základy programování", "FIT VUT", "https://www.fit.vut.cz/study/course/1/.cs")
+IB002 = Course("Algoritmy a datové struktury", "MUNI FI", "https://is.muni.cz/predmet/fi/IB002")
+
+
+async def test_course_command_replies_with_names_and_links_using_either_command_spelling():
     bot = make_bot()
     bot.courses.courses = {
-        "izp": ("Základy programování",),
-        "fit": ("Dějiny a filozofie techniky", "History and Philosophy of Technology"),
+        "izp": (IZP,),
+        "fit": (Course("Dějiny a filozofie techniky", "FIT VUT"), Course("History of Technology", "FIT VUT")),
     }
+    bot.muni_courses.courses = {"ib002": (IB002,)}
 
-    assert await send_command(bot, "/předmět IZP", 1) == "IZP: Základy programování"
-    assert await send_command(bot, "/predmet izp", 2) == "IZP: Základy programování"
+    izp = "IZP:\n• Základy programování (FIT VUT)\n  https://www.fit.vut.cz/study/course/1/.cs"
+    assert await send_command(bot, "/předmět IZP", 1) == izp
+    assert await send_command(bot, "/predmet izp", 2) == izp
     assert await send_command(bot, "/PŘEDMĚT fit", 3) == (
-        "FIT: Dějiny a filozofie techniky; History and Philosophy of Technology"
+        "FIT:\n• Dějiny a filozofie techniky (FIT VUT)\n• History of Technology (FIT VUT)"
     )
-    assert bot.courses.calls == ["IZP", "izp", "fit"]
+    assert await send_command(bot, "/predmet IB002", 4) == (
+        "IB002:\n• Algoritmy a datové struktury (MUNI FI)\n  https://is.muni.cz/predmet/fi/IB002"
+    )
+    assert bot.courses.calls == bot.muni_courses.calls == ["IZP", "izp", "fit", "IB002"]
     assert all(sent[2]["markdown"] is False for sent in bot.signal.sent)
+
+
+async def test_course_command_lists_both_schools():
+    bot = make_bot()
+    bot.courses.courses = {"x1": (Course("Na FITu", "FIT VUT"),)}
+    bot.muni_courses.courses = {"x1": (Course("Na MUNI", "MUNI FI"),)}
+    assert await send_command(bot, "/předmět X1", 1) == "X1:\n• Na FITu (FIT VUT)\n• Na MUNI (MUNI FI)"
 
 
 async def test_course_command_usage_and_unknown_abbreviation():
@@ -880,22 +897,28 @@ async def test_course_command_usage_and_unknown_abbreviation():
 async def test_course_command_network_failure_is_friendly_and_logged(caplog):
     bot = make_bot()
     bot.courses.error = CourseError("down")
-    assert await send_command(bot, "/předmět IZP", 1) == (
-        "Sorry, I couldn't fetch the FIT VUT course list right now."
-    )
+    bot.muni_courses.error = CourseError("also down")
+    assert await send_command(bot, "/předmět IZP", 1) == "Sorry, I couldn't fetch the course lists right now."
     assert "Course lookup failed: down" in caplog.text
+
+
+async def test_course_command_answers_from_one_school_while_the_other_is_down():
+    bot = make_bot()
+    bot.courses.error = CourseError("down")
+    bot.muni_courses.courses = {"ib002": (IB002,)}
+    assert (await send_command(bot, "/předmět IB002", 1)).startswith("IB002:\n• Algoritmy a datové struktury")
 
 
 async def test_course_command_bounds_unknown_echoes_and_duplicate_listings():
     bot = make_bot()
     long_abbreviation = "X" * 100
     assert await send_command(bot, f"/predmet {long_abbreviation}", 1) == (
-        f"I don't know a FIT VUT course abbreviated {'X' * 19}…."
+        f"I don't know a FIT VUT or MUNI course abbreviated {'X' * 19}…."
     )
 
-    bot.courses.courses["izp"] = tuple(f"Course {n}" for n in range(12))
+    bot.courses.courses["izp"] = tuple(Course(f"Course {n}", "FIT VUT") for n in range(12))
     assert await send_command(bot, "/předmět IZP", 2) == (
-        "IZP: " + "; ".join(f"Course {n}" for n in range(10)) + "; …"
+        "IZP:\n" + "\n".join(f"• Course {n} (FIT VUT)" for n in range(10)) + "\n• …"
     )
 
 

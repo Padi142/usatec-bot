@@ -13,7 +13,7 @@ import httpx
 from .cats import GRID_LAYOUTS, CatClient, CatError, CatGenClient
 from .commands import normalize_command
 from .config import Config
-from .courses import CourseClient, CourseCommand, CourseError, parse_course_command
+from .courses import Course, CourseClient, CourseCommand, CourseError, MuniCourseClient, parse_course_command
 from .embeds import EmbedClient, PostLink, find_post_links
 from .features import (
     COOLDOWN_SECONDS,
@@ -370,6 +370,7 @@ class TldrBot:
         sleep_random: Callable[[], float] = random.random,
         embeds: EmbedClient | None = None,  # None means links to posts aren't embedded
         courses: CourseClient | None = None,
+        muni_courses: MuniCourseClient | None = None,
     ):
         self.cfg = cfg
         self.store = store
@@ -390,6 +391,7 @@ class TldrBot:
         self._embed_texts: dict[tuple[str, str], None] = {}  # (group id, text) of recent embeds
         self._pending_embeds = 0
         self.courses = courses or CourseClient()
+        self.muni_courses = muni_courses or MuniCourseClient()
         self._tasks: set[asyncio.Task] = set()
         # Pack edits read the pack and upload a new one, so they take turns.
         self._sticker_lock = asyncio.Lock()
@@ -693,22 +695,36 @@ class TldrBot:
         if command.abbreviation is None:
             await self.reply(msg, "Usage: /předmět <ZKRATKA>, for example /předmět IZP")
             return
-        try:
-            names = await self.courses.lookup(command.abbreviation)
-        except CourseError as e:
-            log.error("Course lookup failed: %s", e)
-            await self.reply(msg, "Sorry, I couldn't fetch the FIT VUT course list right now.")
-            return
-        if names is None:
+        fit, muni = await asyncio.gather(
+            self.courses.lookup(command.abbreviation),
+            self.muni_courses.lookup(command.abbreviation),
+            return_exceptions=True,
+        )
+        courses: list[Course] = []
+        failed = False
+        for found in (fit, muni):
+            if isinstance(found, CourseError):
+                log.error("Course lookup failed: %s", found)
+                failed = True
+            elif isinstance(found, BaseException):
+                raise found
+            elif found is not None:
+                courses += found
+        if not courses:
+            if failed:
+                await self.reply(msg, "Sorry, I couldn't fetch the course lists right now.")
+                return
             abbreviation = command.abbreviation
             if len(abbreviation) > MAX_COURSE_ABBREVIATION_CHARS:
                 abbreviation = abbreviation[: MAX_COURSE_ABBREVIATION_CHARS - 1] + "…"
-            await self.reply(msg, f"I don't know a FIT VUT course abbreviated {abbreviation}.")
+            await self.reply(msg, f"I don't know a FIT VUT or MUNI course abbreviated {abbreviation}.")
             return
-        listing = "; ".join(names[:MAX_COURSE_NAMES])
-        if len(names) > MAX_COURSE_NAMES:
-            listing += "; …"
-        await self.reply(msg, f"{command.abbreviation.upper()}: {listing}")
+        lines = [f"{command.abbreviation.upper()}:"]
+        for course in courses[:MAX_COURSE_NAMES]:
+            lines.append(f"• {course.name} ({course.school})" + (f"\n  {course.url}" if course.url else ""))
+        if len(courses) > MAX_COURSE_NAMES:
+            lines.append("• …")
+        await self.reply(msg, "\n".join(lines))
 
     async def run_feature(self, msg: GroupMessage, command: FeatureCommand) -> None:
         try:
