@@ -12,6 +12,8 @@ from tldr_bot.courses import (
     CourseClient,
     CourseCommand,
     CourseError,
+    MUNI_FACULTIES,
+    MuniCourseClient,
     parse_course_command,
     parse_course_html,
 )
@@ -211,3 +213,73 @@ async def test_course_download_has_a_byte_cap():
             await client.lookup("IZP")
     finally:
         await client.close()
+
+
+# --- MUNI ------------------------------------------------------------------------
+
+MUNI_CHALLENGE = "<html><head><title></title><script>crypto.subtle.digest()</script></head></html>"
+
+
+def muni_client(handler) -> MuniCourseClient:
+    client = MuniCourseClient()
+    client._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return client
+
+
+def muni_page(faculty: str, code: str, name: str) -> httpx.Response:
+    return httpx.Response(200, text=f"<html><head><title>{faculty}:{code} {name} - Informace o předmětu</title>")
+
+
+async def test_muni_asks_every_faculty_and_gets_past_the_challenge():
+    seen: dict[str, int] = {}
+
+    def handler(request: httpx.Request):
+        seen[request.url.path] = seen.get(request.url.path, 0) + 1
+        if request.url.path == "/predmet/fi/IB002":
+            # The first visit only gets the challenge, as without IS MU's cookie.
+            return httpx.Response(200, text=MUNI_CHALLENGE) if seen[request.url.path] == 1 else (
+                muni_page("FI", "IB002", "Algoritmy a\n datové struktury")
+            )
+        if request.url.path == "/predmet/sci/IB002":
+            return muni_page("PřF", "IB002", "Něco jiného")
+        return httpx.Response(404)
+
+    client = muni_client(handler)
+    assert await client.lookup("IB002") == (
+        "Algoritmy a datové struktury (MUNI FI)", "Něco jiného (MUNI PřF)",
+    )
+    assert {path.split("/")[2] for path in seen} == set(MUNI_FACULTIES)
+    # Cached, including for another spelling.
+    assert await client.lookup("ib002") is not None
+    assert seen["/predmet/fi/IB002"] == 2
+
+
+async def test_muni_unknown_codes_and_unsafe_input():
+    requests = []
+
+    def handler(request: httpx.Request):
+        requests.append(request)
+        return httpx.Response(404)
+
+    client = muni_client(handler)
+    assert await client.lookup("NOPE1") is None
+    assert len(requests) == len(MUNI_FACULTIES)
+    for unsafe in ("../x", "a/b", "IB002?x=1", "X" * 21, "ÍB002"):
+        assert await client.lookup(unsafe) is None
+    assert len(requests) == len(MUNI_FACULTIES)
+
+
+async def test_muni_failure_raises_and_isnt_cached():
+    calls = 0
+
+    def handler(request: httpx.Request):
+        nonlocal calls
+        calls += 1
+        return httpx.Response(503)
+
+    client = muni_client(handler)
+    with pytest.raises(CourseError):
+        await client.lookup("IB002")
+    with pytest.raises(CourseError):
+        await client.lookup("IB002")
+    assert calls == 2 * len(MUNI_FACULTIES)

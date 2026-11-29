@@ -1,6 +1,7 @@
-"""Look up FIT VUT course names by abbreviation for /předmět."""
+"""Look up FIT VUT and MUNI course names by abbreviation for /předmět."""
 
 import asyncio
+import re
 import logging
 import time
 from dataclasses import dataclass
@@ -173,3 +174,84 @@ class CourseClient:
         if not courses:
             raise CourseError("The FIT course list contained no courses")
         return courses
+
+
+# --- MUNI -----------------------------------------------------------------------
+
+MUNI_COURSE_URL = "https://is.muni.cz/predmet/{faculty}/{code}"
+# The faculty slugs IS MU uses in course URLs.
+MUNI_FACULTIES = ("fi", "sci", "phil", "law", "med", "ped", "econ", "fss", "fsps", "pharm")
+MUNI_CODE_RE = re.compile(r"[A-Za-z0-9_]{1,20}")
+# "FI:IB002 Algoritmy a datové struktury - Informace o předmětu"
+MUNI_TITLE_RE = re.compile(r"<title>\s*([^:<]+):(\S+)\s+(.*?)\s+-\s+Informace o předmětu", re.DOTALL)
+MUNI_PAGE_MAX_BYTES = 1024 * 1024
+MUNI_CACHE_SIZE = 1000
+# Each lookup asks every faculty, so lookups take turns.
+MUNI_CONCURRENT_LOOKUPS = 2
+
+
+class MuniCourseClient:
+    """Look up MUNI courses by code on IS MU, asking every faculty at once.
+
+    IS MU has no public list, but each faculty's course page has the course name in its title.
+    It answers a first visit with a JavaScript challenge and a session cookie; with the cookie,
+    the next request gets the page, so each page is tried twice. Answers, including "no such
+    course", are cached for a day.
+    """
+
+    def __init__(self, timeout: float = COURSE_FETCH_TIMEOUT_SECONDS):
+        self._http = httpx.AsyncClient(timeout=timeout, follow_redirects=True)
+        self._cache: dict[str, tuple[float, tuple[str, ...] | None]] = {}
+        self._slots = asyncio.Semaphore(MUNI_CONCURRENT_LOOKUPS)
+
+    async def close(self) -> None:
+        await self._http.aclose()
+
+    async def lookup(self, code: str) -> tuple[str, ...] | None:
+        """Every faculty's name for a course code, like "Algoritmy a datové struktury (MUNI FI)", or None."""
+        if not MUNI_CODE_RE.fullmatch(code):
+            return None  # never put arbitrary text into the URL
+        key = code.casefold()
+        if (cached := self._cache.get(key)) is not None and time.monotonic() - cached[0] < COURSE_CACHE_SECONDS:
+            return cached[1]
+        async with self._slots:
+            pages = await asyncio.gather(*(self._course(f, code) for f in MUNI_FACULTIES), return_exceptions=True)
+        if all(isinstance(p, BaseException) for p in pages):
+            raise CourseError(f"IS MU didn't answer for {code}: {pages[0]}")
+        names = tuple(p for p in pages if isinstance(p, str)) or None
+        self._cache[key] = (time.monotonic(), names)
+        while len(self._cache) > MUNI_CACHE_SIZE:
+            del self._cache[next(iter(self._cache))]
+        return names
+
+    async def _course(self, faculty: str, code: str) -> str | None:
+        url = MUNI_COURSE_URL.format(faculty=faculty, code=code)
+        for _ in range(2):  # the first answer can be the challenge that sets the cookie
+            html = await self._page(url)
+            if match := MUNI_TITLE_RE.search(html):
+                faculty_label, _code, name = match.groups()
+                return f"{' '.join(name.split())} (MUNI {faculty_label.strip()})"
+            if "crypto.subtle" not in html:
+                return None  # a real page without a course: this faculty doesn't have it
+        raise CourseError(f"IS MU kept answering {url} with its challenge")
+
+    async def _page(self, url: str) -> str:
+        """The start of a page, or "" when IS MU says it doesn't exist."""
+        try:
+            async with asyncio.timeout(COURSE_FETCH_TIMEOUT_SECONDS):
+                async with self._http.stream("GET", url) as response:
+                    if response.status_code == 404:
+                        return ""
+                    response.raise_for_status()
+                    chunks: list[bytes] = []
+                    size = 0
+                    async for chunk in response.aiter_bytes():
+                        size += len(chunk)
+                        if size > MUNI_PAGE_MAX_BYTES:
+                            break  # the title is near the top
+                        chunks.append(chunk)
+        except TimeoutError as e:
+            raise CourseError(f"{url} timed out") from e
+        except httpx.HTTPError as e:
+            raise CourseError(f"{url}: {type(e).__name__}: {e}") from e
+        return b"".join(chunks).decode(response.encoding or "utf-8", errors="replace")

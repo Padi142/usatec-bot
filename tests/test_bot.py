@@ -842,6 +842,7 @@ def make_bot(**overrides):
         cfg, MessageStore(":memory:", 1000), FakeSignal(), FakeLLM(), FakeCats(), FakeCatGen(),
         sleep_random=lambda: 1.0,
         courses=FakeCourses(),
+        muni_courses=FakeCourses(),
     )
 
 
@@ -860,12 +861,15 @@ async def test_course_command_replies_with_names_using_either_command_spelling()
         "fit": ("Dějiny a filozofie techniky", "History and Philosophy of Technology"),
     }
 
-    assert await send_command(bot, "/předmět IZP", 1) == "IZP: Základy programování"
-    assert await send_command(bot, "/predmet izp", 2) == "IZP: Základy programování"
+    bot.muni_courses.courses = {"ib002": ("Algoritmy a datové struktury (MUNI FI)",)}
+
+    assert await send_command(bot, "/předmět IZP", 1) == "IZP: Základy programování (FIT VUT)"
+    assert await send_command(bot, "/predmet izp", 2) == "IZP: Základy programování (FIT VUT)"
     assert await send_command(bot, "/PŘEDMĚT fit", 3) == (
-        "FIT: Dějiny a filozofie techniky; History and Philosophy of Technology"
+        "FIT: Dějiny a filozofie techniky (FIT VUT); History and Philosophy of Technology (FIT VUT)"
     )
-    assert bot.courses.calls == ["IZP", "izp", "fit"]
+    assert await send_command(bot, "/predmet IB002", 4) == "IB002: Algoritmy a datové struktury (MUNI FI)"
+    assert bot.courses.calls == bot.muni_courses.calls == ["IZP", "izp", "fit", "IB002"]
     assert all(sent[2]["markdown"] is False for sent in bot.signal.sent)
 
 
@@ -880,22 +884,28 @@ async def test_course_command_usage_and_unknown_abbreviation():
 async def test_course_command_network_failure_is_friendly_and_logged(caplog):
     bot = make_bot()
     bot.courses.error = CourseError("down")
-    assert await send_command(bot, "/předmět IZP", 1) == (
-        "Sorry, I couldn't fetch the FIT VUT course list right now."
-    )
+    bot.muni_courses.error = CourseError("also down")
+    assert await send_command(bot, "/předmět IZP", 1) == "Sorry, I couldn't fetch the course lists right now."
     assert "Course lookup failed: down" in caplog.text
+
+
+async def test_course_command_answers_from_one_school_while_the_other_is_down():
+    bot = make_bot()
+    bot.courses.error = CourseError("down")
+    bot.muni_courses.courses = {"ib002": ("Algoritmy a datové struktury (MUNI FI)",)}
+    assert await send_command(bot, "/předmět IB002", 1) == "IB002: Algoritmy a datové struktury (MUNI FI)"
 
 
 async def test_course_command_bounds_unknown_echoes_and_duplicate_listings():
     bot = make_bot()
     long_abbreviation = "X" * 100
     assert await send_command(bot, f"/predmet {long_abbreviation}", 1) == (
-        f"I don't know a FIT VUT course abbreviated {'X' * 19}…."
+        f"I don't know a FIT VUT or MUNI course abbreviated {'X' * 19}…."
     )
 
     bot.courses.courses["izp"] = tuple(f"Course {n}" for n in range(12))
     assert await send_command(bot, "/předmět IZP", 2) == (
-        "IZP: " + "; ".join(f"Course {n}" for n in range(10)) + "; …"
+        "IZP: " + "; ".join(f"Course {n} (FIT VUT)" for n in range(10)) + "; …"
     )
 
 
