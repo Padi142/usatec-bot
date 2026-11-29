@@ -9,7 +9,7 @@ def signal_parse(markup: str) -> tuple[str, set[tuple[int, int, str]]]:
     """A port of signal-cli-rest-api's styled-mode parser (src/utils/textstyleparser.go).
 
     Returns the text Signal shows and its (start, length, style) ranges in UTF-16 units.
-    The zero-width spaces the bot adds are left out, so the ranges line up with what's seen.
+    Zero-width spaces the bot adds stay in, as Signal receives them.
     """
     out, ranges, stack, prev = "", set(), [], ""
     names = {"*": ["ITALIC"], "**": ["BOLD"], "***": ["BOLD", "ITALIC"], "~": ["STRIKETHROUGH"],
@@ -50,7 +50,7 @@ def signal_parse(markup: str) -> tuple[str, set[tuple[int, int, str]]]:
         elif c == "\\" and nxt in ("*", "`", "|", "~"):
             i += 1
         else:
-            out += "" if c == "\u200b" else c
+            out += c
             i += 1
         prev = c
     return out, ranges
@@ -112,16 +112,18 @@ def test_urls_and_escapes_stay_literal():
     [
         ("**bold** *it*", "bold it", {(0, 4, "BOLD"), (5, 2, "ITALIC")}),
         ("***x***", "x", {(0, 1, "BOLD"), (0, 1, "ITALIC")}),
-        # Literal markup characters next to markers.
+        # Literal markup characters next to markers. The invisible separators the bot adds to
+    # keep Signal's parser from misreading them are part of the text Signal receives.
         ("2*3*4 **a*b** ||x|y||", "2*3*4 a*b x|y", {(6, 3, "BOLD"), (10, 3, "SPOILER")}),
-        ("**2\\*** x", "2* x", {(0, 2, "BOLD")}),
-        ("**a**_b_", "ab", {(0, 1, "BOLD"), (1, 1, "ITALIC")}),
-        ("||a\\||| b", "a| b", {(0, 2, "SPOILER")}),
+        ("**2\\*** x", "2*\u200b x", {(0, 3, "BOLD")}),
+        ("**a**_b_", "a\u200bb", {(0, 1, "BOLD"), (2, 1, "ITALIC")}),
+        ("||a\\||| b", "a|\u200b b", {(0, 3, "SPOILER")}),
         ("x\\ **y**", "x\\ y", {(3, 1, "BOLD")}),
-        ("`C:\\`**b**", "C:\\b", {(0, 3, "MONOSPACE"), (3, 1, "BOLD")}),
+        ("`C:\\`**b**", "C:\\\u200bb", {(0, 4, "MONOSPACE"), (4, 1, "BOLD")}),
         ("`~a~` `||`", "~a~ ||", {(0, 3, "MONOSPACE"), (4, 2, "MONOSPACE")}),
         # Ranges count UTF-16 units, so emoji take two.
         ("🐈 **cat**", "🐈 cat", {(3, 3, "BOLD")}),
+        ("🐈 **a**_b_", "🐈 a\u200bb", {(3, 1, "BOLD"), (5, 1, "ITALIC")}),
     ],
 )
 def test_signal_shows_what_the_markdown_meant(markdown, text, ranges):
@@ -131,3 +133,24 @@ def test_signal_shows_what_the_markdown_meant(markdown, text, ranges):
 def test_plain_text_goes_through_unchanged():
     text = "Kiko got a new car (finally) - see https://x.cz?a=1#b"
     assert markdown_to_styled(text) == text
+
+
+@pytest.mark.parametrize("text", ["~~~5 min", "\\\\server\\share", r"C:\Users\me", r"a \. b \# c"])
+def test_lines_and_backslashes_that_look_like_markdown_stay_as_written(text):
+    assert parse_markdown(text) == [Span(text)]
+
+
+def test_a_backtick_block_only_closes_on_backticks():
+    assert parse_markdown("```\n~~~ not a fence\n```\nafter") == [
+        Span("~~~ not a fence", frozenset({M})), Span("\nafter"),
+    ]
+
+
+def test_emphasis_can_span_lines_of_one_paragraph():
+    assert parse_markdown("**first line\nsecond line** x") == [
+        Span("first line\nsecond line", frozenset({B})), Span(" x"),
+    ]
+
+
+def test_emphasis_doesnt_cross_a_blank_line():
+    assert parse_markdown("*a\n\nb*") == [Span("*a\n\nb*")]

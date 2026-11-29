@@ -60,9 +60,10 @@ bot is linked to your own account, use Note to Self for this.
 same slugs as `/model`, so embedding and decision models are rejected. Each model works on one
 request at a time, shared with `/tldr`.
 
-Signal doesn't render Markdown, so the bot turns the Markdown in what it sends (bold, italic,
-strikethrough, `code`, code blocks, `||spoilers||`, headings, bullets and links) into Signal's own
-text styles. Replies that echo what people typed, like `/react` rules, are sent as written.
+Signal doesn't render Markdown, so the bot turns the Markdown in LLM output (`/tldr`, `/prompt`
+and "What's new": bold, italic, strikethrough, `code`, code blocks, `||spoilers||`, headings,
+bullets and links) into Signal's own text styles. Everything else is sent as written, so what
+people typed is never restyled.
 
 `/macka` replies with a random cat picture from [kocicividea.cz](https://kocicividea.cz/).
 

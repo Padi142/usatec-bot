@@ -427,7 +427,7 @@ class TldrBot:
             for group_id in group_ids:
                 if text is not None:
                     try:
-                        timestamp = await self.signal.send_group(group_id, text)
+                        timestamp = await self.signal.send_group(group_id, text, markdown=True)
                     except httpx.HTTPError as e:
                         log.error("Deploy announcement to group %s failed: %s", group_id, e)
                         continue  # the next start tries this group again
@@ -546,9 +546,9 @@ class TldrBot:
         text: str,
         attachments: list[tuple[str, bytes]] | None = None,
         sticker: Sticker | None = None,
-        markdown: bool = True,
+        markdown: bool = False,
     ) -> None:
-        """Reply to a group message, quoting it. markdown=False sends text verbatim."""
+        """Reply to a group message, quoting it. markdown=True (for LLM output) shows its Markdown as Signal styles."""
         timestamp = await self.signal.send_group(
             to.group_id,
             text,
@@ -933,13 +933,12 @@ class TldrBot:
 
     async def run_react_command(self, msg: GroupMessage | DirectMessage, command: ReactCommand) -> None:
         try:
-            # Verbatim: the rules' topics are whatever people typed.
             text = self._react_command_reply(command)
             match msg:
                 case GroupMessage():
-                    await self.reply(msg, text, markdown=False)
+                    await self.reply(msg, text)
                 case DirectMessage():
-                    await self.signal.send_direct(msg.sender_number or msg.sender_id, text, markdown=False)
+                    await self.signal.send_direct(msg.sender_number or msg.sender_id, text)
         except Exception:
             log.exception("/react failed")
 
@@ -1087,7 +1086,7 @@ class TldrBot:
             return
         finally:
             await self.signal.set_typing(msg.group_id, False)
-        await self.reply(msg, answer)
+        await self.reply(msg, answer, markdown=True)
 
     async def _summarize(self, msg: GroupMessage, command: TldrCommand, model: str) -> None:
         max_count = self.cfg.max_count
@@ -1163,4 +1162,4 @@ class TldrBot:
             notes.append("older ones trimmed to fit the LLM context")
         if notes:
             header += f" ({', '.join(notes)})"
-        await self.reply(msg, f"{header}:\n\n{summary}")
+        await self.reply(msg, f"{header}:\n\n{summary}", markdown=True)

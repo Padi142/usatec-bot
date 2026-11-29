@@ -38,10 +38,13 @@ _DELIMITERS: tuple[tuple[str, frozenset[Style]], ...] = (
     ("*", frozenset({Style.ITALIC})),
     ("_", frozenset({Style.ITALIC})),
 )
-_ESCAPABLE = set("\\`*_~|[]()#+-.!>")
+# Only markup characters: "\\" stays two backslashes, so paths like \\server survive.
+_ESCAPABLE = set("`*_~|[]")
 _LINK_RE = re.compile(r"\[([^\]\n]+)\]\(([^)\s]+)\)")
 _URL_RE = re.compile(r"https?://[^\s<>]+[^\s<>.,;:!?)\]'\"]")
-_FENCE_RE = re.compile(r"^\s*(```|~~~)")
+# Only ``` fences: a line like "~~~5 min" is text. A closing fence has no info string.
+_FENCE_OPEN_RE = re.compile(r"^\s{0,3}```[^`]*$")
+_FENCE_CLOSE_RE = re.compile(r"^\s{0,3}```\s*$")
 _HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.*?)(?:\s+#+)?\s*$")
 _BULLET_RE = re.compile(r"^(\s*)[-*+]\s+(.*)$")
 
@@ -55,21 +58,45 @@ def parse_markdown(text: str) -> list[Span]:
     """
     spans: list[Span] = []
     in_fence = False
-    for line in text.split("\n"):
-        if _FENCE_RE.match(line):
-            in_fence = not in_fence
-            continue  # the fence line itself isn't shown
+    paragraph: list[str] = []  # plain lines, parsed together so emphasis can span lines
+
+    def flush_paragraph() -> None:
+        if paragraph:
+            spans.extend(_inline("\n".join(paragraph), frozenset()))
+            paragraph.clear()
+
+    def newline() -> None:
+        flush_paragraph()
         if spans:
             spans.append(Span("\n"))
-        if in_fence:
-            spans.append(Span(line, frozenset({Style.MONOSPACE})))
-        elif heading := _HEADING_RE.match(line):
-            spans += _inline(heading[1], frozenset({Style.BOLD}))
-        elif bullet := _BULLET_RE.match(line):
-            spans.append(Span(f"{bullet[1]}• "))
-            spans += _inline(bullet[2], frozenset())
+
+    first = True
+    for line in text.split("\n"):
+        if (_FENCE_CLOSE_RE if in_fence else _FENCE_OPEN_RE).match(line):
+            in_fence = not in_fence
+            continue  # the fence line itself isn't shown
+        heading = None if in_fence else _HEADING_RE.match(line)
+        bullet = None if in_fence or heading else _BULLET_RE.match(line)
+        if in_fence or heading or bullet or not line.strip():
+            if not first:
+                newline()
+            if in_fence:
+                spans.append(Span(line, frozenset({Style.MONOSPACE})))
+            elif heading:
+                spans.extend(_inline(heading[1], frozenset({Style.BOLD})))
+            elif bullet:
+                spans.append(Span(f"{bullet[1]}• "))
+                spans.extend(_inline(bullet[2], frozenset()))
+            else:
+                spans.append(Span(line))
+        elif paragraph:
+            paragraph.append(line)
         else:
-            spans += _inline(line, frozenset())
+            if not first:
+                newline()
+            paragraph.append(line)
+        first = False
+    flush_paragraph()
     return _merge(spans)
 
 
@@ -157,7 +184,7 @@ def _find_closer(s: str, start: int, delimiter: str) -> int | None:
     """Where the delimiter opened before start closes, skipping escapes, code and longer runs."""
     i = start
     while i < len(s):
-        if s[i] == "\\":
+        if s[i] == "\\" and i + 1 < len(s) and s[i + 1] in _ESCAPABLE:
             i += 2
         elif s[i] == "`":
             run = _run_length(s, i, "`")

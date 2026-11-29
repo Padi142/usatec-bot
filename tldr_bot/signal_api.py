@@ -289,12 +289,12 @@ class SignalClient:
         quote_text: str | None = None,
         attachments: list[tuple[str, bytes]] | None = None,
         sticker: Sticker | None = None,
-        markdown: bool = True,
+        markdown: bool = False,
     ) -> int | None:
         """Send a group message and return its timestamp. attachments are (content type, data) pairs.
 
-        A sticker has to be from a pack the account has installed. With markdown, text's
-        Markdown is shown as Signal text styles; without it, text is sent exactly as written.
+        A sticker has to be from a pack the account has installed. With markdown (for LLM output),
+        text's Markdown is shown as Signal text styles; by default text is sent exactly as written.
         """
         body: dict = {
             "number": self.number,
@@ -328,7 +328,7 @@ class SignalClient:
         )
         resp.raise_for_status()
 
-    async def send_direct(self, recipient: str, text: str, markdown: bool = True) -> None:
+    async def send_direct(self, recipient: str, text: str, markdown: bool = False) -> None:
         """Send a direct message to a phone number or UUID. markdown works as in send_group."""
         resp = await self._http.post(
             "/v2/send", json={"number": self.number, "recipients": [recipient], **_message(text, markdown)},
