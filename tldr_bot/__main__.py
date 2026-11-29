@@ -5,6 +5,7 @@ import os
 from .bot import TldrBot
 from .cats import CatClient, CatGenClient
 from .config import Config
+from .embeds import EmbedClient
 from .features import GitHubClient
 from .health import heartbeat
 from .llm import LLMClient
@@ -24,9 +25,10 @@ async def main() -> None:
     stickers = Stickers(signal)
     github = GitHubClient(cfg.github_token, cfg.github_repo)
     packs = StickerPackUploader(cfg.signal_cli_dir, cfg.signal_number) if cfg.signal_cli_dir else None
+    embeds = EmbedClient() if cfg.embed_posts else None
     health = asyncio.create_task(heartbeat(signal))
     try:
-        await TldrBot(cfg, store, signal, llm, cats, cat_gen, stickers, github, packs).run()
+        await TldrBot(cfg, store, signal, llm, cats, cat_gen, stickers, github, packs, embeds=embeds).run()
     finally:
         health.cancel()
         await signal.close()
@@ -38,6 +40,8 @@ async def main() -> None:
         await github.close()
         if packs:
             await packs.close()
+        if embeds:
+            await embeds.close()
         store.close()
 
 

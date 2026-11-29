@@ -73,6 +73,33 @@ with the `flowmatch-cats-tti` text-to-cat model. `/mackagen 2x2`, `/mackagen 3x3
 and `/mackagen 5x5` make a grid of 4, 9, 16 or 25 cats in one picture (only without a prompt). Generating takes around 20 seconds, and
 it needs `CAT_GEN_API_KEY` to be set.
 
+Links to social posts get the post inline: the bot replies with the author and text, and with
+the post's pictures and videos as attachments, so nobody has to open the app. This works for X,
+Instagram, TikTok, Reddit and Bluesky, up to 3 links per message. The platforms block bots, so
+the bot asks public "fix embed" services instead, trying the next one when a service is down:
+
+| Platform  | Services, in order                                              |
+|-----------|-----------------------------------------------------------------|
+| X         | [fxtwitter](https://github.com/FxEmbed/FxEmbed)'s API, vxtwitter's API |
+| Instagram | eeinstagram.com, toinstagram.com (both [InstaFix](https://github.com/Wikidepia/InstaFix)) |
+| TikTok    | tnktok.com ([fxTikTok](https://github.com/okdargy/fxTikTok))     |
+| Reddit    | vxreddit.com, rxddit.com                                         |
+| Bluesky   | Bluesky's public API, fxbsky.app                                 |
+
+When none of them has the post, the bot stays silent rather than posting a link nobody asked
+for. A service whose pictures or videos don't download is followed by the next one, for the media
+only: the text comes from the first service that had it. That's how Bluesky videos get attached,
+since Bluesky's API only has them as streams. Without fxbsky.app, they come as their thumbnail.
+Threads isn't supported, because none of its fix-embed services currently work.
+
+Pictures can be up to 8 MB and videos up to 50 MB, at most 4 per post and 60 MB together, and
+bigger ones are left out. An embed that isn't ready 90 seconds after the link was posted is
+dropped, and so are new links while 6 are already waiting. The bot only fetches from these
+services and each platform's media hosts, over https, and only when the host resolves to public
+addresses. It ignores messages from its own account, so on a linked personal account your own
+links get no embed. Set `EMBED_POSTS=false` to turn this off. The services see which posts are
+shared, but not who shared them.
+
 `/feature <request>` saves a feature request as a GitHub issue labeled `feature-request`,
 and replies with its link. Open requests get built in batches, see
 [`.claude/skills/build-features`](.claude/skills/build-features/SKILL.md). The repo is public,

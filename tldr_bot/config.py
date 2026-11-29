@@ -96,6 +96,8 @@ class Config:
     # signal-cli's data directory, for the account credentials /sticker uploads packs with.
     # Without it, /sticker is disabled.
     signal_cli_dir: str | None = None
+    # Reply to links to social posts with the post's text and media.
+    embed_posts: bool = True
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -123,4 +125,5 @@ class Config:
             announce_updates=_bool("ANNOUNCE_UPDATES", cls.announce_updates),
             source_commit=os.environ.get("SOURCE_COMMIT", "").strip() or None,
             signal_cli_dir=os.environ.get("SIGNAL_CLI_DIR") or None,
+            embed_posts=_bool("EMBED_POSTS", cls.embed_posts),
         )
