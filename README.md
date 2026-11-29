@@ -30,6 +30,10 @@ and 🛏️ sleep. Most messages get no reaction. A decision model (`REACTION_MO
 [`vllm-sr-d3-flash`](https://huggingface.co/vllm-sr/d3-flash)) decides this for every message,
 so reactions have a small token cost.
 
+Independently of reactions, an ordinary group message sent between 02:00 and 06:00
+Europe/Prague time has a 5% chance of getting a quoted `PADEJ SPAT` reply. Commands
+and the bot's own messages never trigger it.
+
 The rules can be changed in a group, or in a direct message to the bot:
 
 - `/react` — show the rules,

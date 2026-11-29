@@ -5,7 +5,7 @@ import json
 import random
 import sqlite3
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -17,10 +17,13 @@ from tldr_bot.bot import (
     MAX_STICKER_SOURCE_BYTES,
     LOCAL_TZ,
     MAX_PENDING_REACTIONS,
+    SLEEP_REPLY_PROBABILITY,
+    SLEEP_REPLY_TEXT,
     TldrBot,
     TldrCommand,
     build_transcript,
     format_since,
+    is_late_night,
     is_macka_command,
     parse_command,
     MackaGenCommand,
@@ -178,6 +181,28 @@ def test_resolve_since_time_boundary():
     # hh:mm equal to the current wall clock is today (now still has seconds left).
     now = datetime(2026, 6, 5, 16, 23, 45, tzinfo=LOCAL_TZ)
     assert resolve_since_time((16, 23), now) == datetime(2026, 6, 5, 16, 23, tzinfo=LOCAL_TZ)
+
+
+@pytest.mark.parametrize(
+    "now, expected",
+    [
+        (datetime(2026, 6, 5, 1, 59, tzinfo=LOCAL_TZ), False),
+        (datetime(2026, 6, 5, 2, 0, tzinfo=LOCAL_TZ), True),
+        (datetime(2026, 6, 5, 5, 59, tzinfo=LOCAL_TZ), True),
+        (datetime(2026, 6, 5, 6, 0, tzinfo=LOCAL_TZ), False),
+        # Spring DST skips 02:00: 01:59 CET is outside, 03:00 CEST is inside.
+        (datetime(2026, 3, 29, 0, 59, tzinfo=timezone.utc), False),
+        (datetime(2026, 3, 29, 1, 0, tzinfo=timezone.utc), True),
+        (datetime(2026, 3, 29, 4, 0, tzinfo=timezone.utc), False),
+        # Both occurrences of 02:00 during autumn DST are inside the window.
+        (datetime(2026, 10, 25, 0, 0, tzinfo=timezone.utc), True),
+        (datetime(2026, 10, 25, 1, 0, tzinfo=timezone.utc), True),
+        (datetime(2026, 10, 25, 3, 59, tzinfo=timezone.utc), True),
+        (datetime(2026, 10, 25, 5, 0, tzinfo=timezone.utc), False),
+    ],
+)
+def test_late_night_window(now, expected):
+    assert is_late_night(now) is expected
 
 
 def test_format_since():
@@ -757,7 +782,10 @@ def make_bot(**overrides):
         allowed_groups=frozenset(),
     )
     cfg = Config(**(settings | overrides))
-    return TldrBot(cfg, MessageStore(":memory:", 1000), FakeSignal(), FakeLLM(), FakeCats(), FakeCatGen())
+    return TldrBot(
+        cfg, MessageStore(":memory:", 1000), FakeSignal(), FakeLLM(), FakeCats(), FakeCatGen(),
+        sleep_random=lambda: 1.0,
+    )
 
 
 async def send_command(bot, text, ts):
@@ -872,6 +900,75 @@ async def test_llm_prompt_sends_only_the_text():
     llm = LLMClient("http://llm/v1", None, 10)
     llm._http._transport = httpx.MockTransport(handler)
     assert await llm.prompt("hi", "m") == "hello"
+
+
+AT_3AM = round(datetime(2026, 6, 5, 3, 0, tzinfo=LOCAL_TZ).timestamp() * 1000)
+
+
+async def test_late_night_reply_quotes_the_message_and_keeps_the_reaction():
+    bot = make_bot()
+    bot._sleep_random = lambda: SLEEP_REPLY_PROBABILITY - 0.001
+    bot.llm.reaction_choice = Choice("🍺", 0.9)
+
+    bot.handle(envelope(group_data("jdeme na pivo?", ts=AT_3AM)))
+    await finish_tasks(bot)
+
+    assert bot.signal.sent == [(GROUP, SLEEP_REPLY_TEXT, {
+        "quote_timestamp": AT_3AM,
+        "quote_author": "+420111",
+        "quote_text": "jdeme na pivo?",
+        "attachments": None,
+        "sticker": None,
+    })]
+    assert bot.signal.reactions == [(GROUP, "🍺", "+420111", AT_3AM)]
+
+
+async def test_late_night_probability_threshold_does_not_reply():
+    bot = make_bot()
+    bot._sleep_random = lambda: SLEEP_REPLY_PROBABILITY
+
+    bot.handle(envelope(group_data("hello", ts=AT_3AM)))
+    await finish_tasks(bot)
+
+    assert bot.signal.sent == []
+
+
+async def test_late_night_uses_when_the_message_was_sent():
+    bot = make_bot()
+    bot._sleep_random = lambda: 0.0
+    before_2am = round(datetime(2026, 6, 5, 1, 59, tzinfo=LOCAL_TZ).timestamp() * 1000)
+
+    bot.handle(envelope(group_data("still up", ts=before_2am)))
+    await finish_tasks(bot)
+
+    assert bot.signal.sent == []
+
+
+@pytest.mark.parametrize("text", ["/unknown", "/tldr 0", "/model", "   "])
+async def test_commands_and_blank_messages_never_trigger_late_night_reply(text):
+    bot = make_bot()
+    def unexpected_roll():
+        raise AssertionError("commands must not reach the probability gate")
+
+    bot._sleep_random = unexpected_roll
+    bot.handle(envelope(group_data(text, ts=AT_3AM)))
+    await finish_tasks(bot)
+
+    assert all(reply != SLEEP_REPLY_TEXT for _, reply, _ in bot.signal.sent)
+
+
+async def test_own_message_never_triggers_late_night_reply():
+    bot = make_bot()
+    def unexpected_roll():
+        raise AssertionError("own messages must not reach the probability gate")
+
+    bot._sleep_random = unexpected_roll
+    payload = envelope(group_data("from my phone", ts=AT_3AM), sync=True)
+    payload["envelope"]["sourceNumber"] = bot.cfg.signal_number
+    bot.handle(payload)
+    await finish_tasks(bot)
+
+    assert bot.signal.sent == []
 
 
 async def test_reacts_with_the_emoji_of_the_matching_rule():
