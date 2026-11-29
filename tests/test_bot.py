@@ -83,6 +83,7 @@ from tldr_bot.sticker_pack import (
     StickerUploadError,
     StickerUsage,
     account_credentials,
+    emoji_from_response,
     make_sticker,
     pack_sheet,
     parse_sticker_command,
@@ -504,6 +505,20 @@ async def test_llm_describe_images():
         await llm.describe_images([("image/jpeg", b"JPEG")], "gemma4")
 
 
+async def test_llm_choose_image_emoji():
+    def handler(request: httpx.Request):
+        body = json.loads(request.content)
+        assert body["model"] == "gemma4" and body["temperature"] == 0
+        text, image = body["messages"][0]["content"]
+        assert "exactly one emoji" in text["text"]
+        assert image == {"type": "image_url", "image_url": {"url": "data:image/png;base64,UE5H"}}
+        return httpx.Response(200, json={"choices": [{"message": {"content": "😺"}}]})
+
+    llm = LLMClient("http://llm/v1", None, 10)
+    llm._http._transport = httpx.MockTransport(handler)
+    assert await llm.choose_image_emoji(("image/png", b"PNG"), "gemma4") == "😺"
+
+
 async def test_llm_summarize_strips_think():
     def handler(request: httpx.Request):
         body = json.loads(request.content)
@@ -754,6 +769,8 @@ class FakeLLM:
         self.decisions = []
         self.described = []  # the images of each description request
         self.description = "A black cat."
+        self.image_emoji_requests = []
+        self.image_emoji = DEFAULT_EMOJI
         self.prompts = []
         self.prompt_error = None
         self.commit_logs = []
@@ -771,6 +788,12 @@ class FakeLLM:
         if isinstance(self.description, Exception):
             raise self.description
         return self.description
+
+    async def choose_image_emoji(self, image, model):
+        self.image_emoji_requests.append((image, model))
+        if isinstance(self.image_emoji, Exception):
+            raise self.image_emoji
+        return self.image_emoji
 
     async def choose(self, state, instructions, criteria, model):
         self.decisions.append((state, criteria, model))
@@ -1954,6 +1977,23 @@ def png(width=40, height=20, color=(255, 0, 0, 255)) -> bytes:
     return out.getvalue()
 
 
+@pytest.mark.parametrize("response, expected", [
+    ("😺", "😺"),
+    ("  🇨🇿\n", "🇨🇿"),
+    ("👍🏽", "👍🏽"),
+    ("1️⃣", "1️⃣"),
+    ("👨‍👩‍👧‍👦", "👨‍👩‍👧‍👦"),
+    ("a cat", None),
+    ("a cat 😺", None),
+    ("😺🐦", None),
+    ("😺 🐦", None),
+    ("**😺**", None),
+    ("", None),
+])
+def test_emoji_from_response(response, expected):
+    assert emoji_from_response(response) == expected
+
+
 @pytest.mark.parametrize("text, expected", [
     ("/sticker", StickerAdd()),
     ("/STICKER 😺 ", StickerAdd("😺")),
@@ -2168,6 +2208,54 @@ async def test_sticker_from_a_reply_to_an_image():
     assert text == "" and kwargs["sticker"] == Sticker(pack.pack_id, 0) and kwargs["quote_timestamp"] == 8
     # The command isn't chat.
     assert [m.timestamp for m in bot.store.last_before(GROUP, 100, 100)] == [7]
+
+
+async def test_sticker_uses_vision_emoji_when_none_is_given():
+    bot = sticker_bot()
+    bot.llm.image_emoji = "😺"
+    bot.handle(envelope(group_data("/sticker", ts=1, attachments=[{"contentType": "image/png", "id": "a.jpg"}])))
+    await finish_tasks(bot)
+
+    [stickers] = bot.sticker_packs.uploads
+    assert [s.emoji for s in stickers] == ["😺"]
+    [((content_type, image), model)] = bot.llm.image_emoji_requests
+    assert content_type == "image/png" and image == stickers[0].image
+    assert model == bot.cfg.vision_model
+
+
+async def test_explicit_sticker_emoji_wins_without_calling_vision():
+    bot = sticker_bot()
+    bot.llm.image_emoji = LLMError("must not be called")
+    bot.handle(envelope(group_data("/sticker 🐦", ts=1, attachments=[{"contentType": "image/png", "id": "a.jpg"}])))
+    await finish_tasks(bot)
+
+    assert [s.emoji for s in bot.sticker_packs.uploads[0]] == ["🐦"]
+    assert bot.llm.image_emoji_requests == []
+
+
+@pytest.mark.parametrize("response", ["a cat", "😺🐦", LLMError("model failed")])
+async def test_sticker_emoji_falls_back_to_default(response):
+    bot = sticker_bot()
+    bot.llm.image_emoji = response
+    bot.handle(envelope(group_data("/sticker", ts=1, attachments=[{"contentType": "image/png", "id": "a.jpg"}])))
+    await finish_tasks(bot)
+
+    assert [s.emoji for s in bot.sticker_packs.uploads[0]] == [DEFAULT_EMOJI]
+    assert bot.store.stickers()[0].emoji == DEFAULT_EMOJI
+
+
+async def test_sticker_emoji_times_out_to_default(monkeypatch):
+    bot = sticker_bot()
+
+    async def slow_response(image, model):
+        await asyncio.sleep(60)
+
+    bot.llm.choose_image_emoji = slow_response
+    monkeypatch.setattr(bot_module, "QUICK_TIMEOUT", 0.001)
+    bot.handle(envelope(group_data("/sticker", ts=1, attachments=[{"contentType": "image/png", "id": "a.jpg"}])))
+    await finish_tasks(bot)
+
+    assert [s.emoji for s in bot.sticker_packs.uploads[0]] == [DEFAULT_EMOJI]
 
 
 async def test_sticker_from_an_image_with_the_command_as_caption_and_from_the_bots_own_image():

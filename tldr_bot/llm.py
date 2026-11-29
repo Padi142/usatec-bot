@@ -53,6 +53,11 @@ DESCRIBE_PROMPT = (
     "Transcribe any readable text in the pictures, such as in a screenshot."
 )
 DESCRIPTION_TOKENS = 300
+IMAGE_EMOJI_PROMPT = (
+    "Choose the single emoji that best represents this picture. "
+    "Respond with exactly one emoji and no words, explanation or punctuation."
+)
+IMAGE_EMOJI_TOKENS = 16
 
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
@@ -201,6 +206,19 @@ class LLMClient:
         return await self._chat(
             model, [{"role": "user", "content": content}], temperature=0, max_tokens=DESCRIPTION_TOKENS,
             timeout=QUICK_TIMEOUT,
+        )
+
+    async def choose_image_emoji(self, image: tuple[str, bytes], model: str) -> str:
+        """The vision model's raw emoji suggestion for a (content type, data) picture."""
+        content_type, data = image
+        image_url = f"data:{content_type};base64,{base64.b64encode(data).decode()}"
+        content = [
+            {"type": "text", "text": IMAGE_EMOJI_PROMPT},
+            {"type": "image_url", "image_url": {"url": image_url}},
+        ]
+        return await self._chat(
+            model, [{"role": "user", "content": content}], temperature=0,
+            max_tokens=IMAGE_EMOJI_TOKENS, timeout=QUICK_TIMEOUT,
         )
 
     async def _chat(self, model: str, messages: list[dict], timeout: float | None = None, **options: float) -> str:

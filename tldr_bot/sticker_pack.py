@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+import emoji
 import httpx
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
@@ -47,9 +48,17 @@ UPLOAD_CONCURRENCY = 8
 STICKER_RE = re.compile(r"^\s*/sticker(?:\s+(.*?))?\s*$", re.IGNORECASE | re.DOTALL)
 
 
+def emoji_from_response(text: str) -> str | None:
+    """Exactly one emoji grapheme from a model response, ignoring surrounding whitespace."""
+    candidate = text.strip()
+    # Unlike counting code points, this accepts flags, keycaps, skin tones and ZWJ sequences,
+    # but rejects prose and multiple emoji.
+    return candidate if emoji.is_emoji(candidate) else None
+
+
 @dataclass(frozen=True)
 class StickerAdd:
-    emoji: str | None = None  # None means the default emoji
+    emoji: str | None = None  # None asks the vision model, with the default emoji as fallback
 
 
 @dataclass(frozen=True)

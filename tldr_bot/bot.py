@@ -26,7 +26,7 @@ from .features import (
     issue_title,
     parse_feature_command,
 )
-from .llm import LLMClient, LLMError, ModelInfo
+from .llm import QUICK_TIMEOUT, LLMClient, LLMError, ModelInfo
 from .reactions import (
     INSTRUCTIONS,
     MAX_DESCRIPTION_CHARS,
@@ -76,6 +76,7 @@ from .sticker_pack import (
     StickerRemove,
     StickerUploadError,
     StickerUsage,
+    emoji_from_response,
     make_sticker,
     pack_sheet,
     parse_sticker_command,
@@ -692,10 +693,12 @@ class TldrBot:
                 if isinstance(image, str):
                     return image
                 try:
-                    sticker = NewSticker(await asyncio.to_thread(make_sticker, image), emoji or DEFAULT_EMOJI)
+                    sticker_image = await asyncio.to_thread(make_sticker, image)
                 except StickerError as e:
                     log.warning("Sticker conversion failed: %s", e)
                     return "I couldn't turn that into a sticker."
+                chosen_emoji = emoji if emoji is not None else await self._auto_sticker_emoji(sticker_image)
+                sticker = NewSticker(sticker_image, chosen_emoji)
                 stickers = [*self.store.stickers(), sticker]
                 # Saved only once the pack with it is uploaded.
                 pack = await self.sticker_packs.upload(stickers)
@@ -711,6 +714,20 @@ class TldrBot:
         except httpx.HTTPError as e:
             log.warning("Sending the new sticker failed: %s", e)
             return f"Added as sticker {position + 1}:\n{pack.url}"
+
+    async def _auto_sticker_emoji(self, image: bytes) -> str:
+        """A vision model's emoji for a new sticker, or the default if it can't choose one."""
+        try:
+            async with asyncio.timeout(QUICK_TIMEOUT):
+                response = await self.llm.choose_image_emoji(("image/png", image), self.cfg.vision_model)
+            chosen = emoji_from_response(response)
+        except Exception:
+            log.exception("Sticker emoji selection failed, using the default")
+            return DEFAULT_EMOJI
+        if chosen is None:
+            log.warning("Sticker emoji selection returned something other than one emoji, using the default")
+            return DEFAULT_EMOJI
+        return chosen
 
     async def _sticker_source(self, msg: GroupMessage) -> bytes | str:
         """The image a /sticker message is about, its own or the one it replies to, or why there's none."""

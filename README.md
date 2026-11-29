@@ -91,8 +91,9 @@ image after new merges announces them early. With `ALLOWED_GROUPS` empty it anno
 account never broadcasts to every group it's in. Set `ANNOUNCE_UPDATES=false` to turn these announcements off.
 
 `/sticker` as a reply to an image adds it to the sticker pack all groups share, and the bot
-replies with the new sticker. Tap it to install the pack. `/sticker 😺` gives the sticker an emoji,
-and an image sent with `/sticker` as its caption works too. `/sticker` on its own shows the pack's link.
+replies with the new sticker. Tap it to install the pack. `/sticker 😺` gives the sticker an emoji;
+without one, the vision model picks an emoji for the picture, falling back to 🙂 if it can't.
+An image sent with `/sticker` as its caption works too. `/sticker` on its own shows the pack's link.
 
 `/sticker list` sends a picture of the pack with each sticker's number. `/sticker remove 3 5`
 removes stickers 3 and 5, and `/sticker emoji 3 😺` changes sticker 3's emoji. Both also work
