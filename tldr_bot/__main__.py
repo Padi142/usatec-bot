@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 
+from .ask import AgentClient
 from .bot import TldrBot
 from .cats import CatClient, CatGenClient
 from .config import Config
@@ -29,11 +30,12 @@ async def main() -> None:
     embeds = EmbedClient() if cfg.embed_posts else None
     courses = CourseClient()
     muni_courses = MuniCourseClient()
+    agent = AgentClient(cfg.agent_url) if cfg.agent_url else None
     health = asyncio.create_task(heartbeat(signal))
     try:
         await TldrBot(
             cfg, store, signal, llm, cats, cat_gen, stickers, github, packs, embeds=embeds, courses=courses,
-            muni_courses=muni_courses,
+            muni_courses=muni_courses, agent=agent,
         ).run()
     finally:
         health.cancel()
@@ -50,6 +52,8 @@ async def main() -> None:
             await packs.close()
         if embeds:
             await embeds.close()
+        if agent:
+            await agent.close()
         store.close()
 
 

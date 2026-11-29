@@ -98,6 +98,10 @@ class Config:
     signal_cli_dir: str | None = None
     # Reply to links to social posts with the post's text and media.
     embed_posts: bool = True
+    # The /ask web-research agent (agent/ in this repo). None means /ask is disabled.
+    agent_url: str | None = "http://agent:8787"
+    # The agent's default model, which it uses when /ask names none. It has to support tool calling.
+    ask_model: str = "agentic"
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -126,4 +130,7 @@ class Config:
             source_commit=os.environ.get("SOURCE_COMMIT", "").strip() or None,
             signal_cli_dir=os.environ.get("SIGNAL_CLI_DIR") or None,
             embed_posts=_bool("EMBED_POSTS", cls.embed_posts),
+            # Unset means the compose default, set but empty turns /ask off.
+            agent_url=(os.environ.get("AGENT_URL", cls.agent_url or "").strip().rstrip("/") or None),
+            ask_model=os.environ.get("ASK_MODEL", "").strip() or cls.ask_model,
         )
