@@ -22,6 +22,7 @@ import emoji
 import httpx
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from .commands import normalize_command
 from .stickers import SIGNAL_CA, SIGNAL_CDN, StickerError, build_manifest, encrypt
 from .store import PackRef
 
@@ -100,7 +101,7 @@ def parse_sticker_command(text: str) -> StickerCommand | None:
     Returns None for other commands. Whether a bare "/sticker" adds an image or shows
     the usage depends on whether there's an image, so that's for the caller to decide.
     """
-    m = STICKER_RE.match(text)
+    m = STICKER_RE.match(normalize_command(text))
     if not m:
         return None
     args = (m[1] or "").split()

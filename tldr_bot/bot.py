@@ -11,7 +11,9 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from .cats import GRID_LAYOUTS, CatClient, CatError, CatGenClient
+from .commands import normalize_command
 from .config import Config
+from .courses import CourseClient, CourseCommand, CourseError, parse_course_command
 from .embeds import EmbedClient, PostLink, find_post_links
 from .features import (
     COOLDOWN_SECONDS,
@@ -206,7 +208,7 @@ def parse_command(text: str) -> TldrCommand | None:
 
     Any form can end with a model slug, which is used for that summary only.
     """
-    words = text.split()
+    words = normalize_command(text).split()
     if not words or words[0].lower() != "/tldr":
         return None
     args = words[1:]
@@ -255,7 +257,7 @@ def format_since(cutoff: datetime, now: datetime) -> str:
 
 
 def is_macka_command(text: str) -> bool:
-    return MACKA_RE.match(text) is not None
+    return MACKA_RE.match(normalize_command(text)) is not None
 
 
 @dataclass(frozen=True)
@@ -266,7 +268,7 @@ class MackaGenCommand:
 
 def parse_macka_gen(text: str) -> MackaGenCommand | None:
     """Parse "/mackagen [2x2|3x3|4x4|5x5] [prompt]". Returns None for other commands."""
-    m = MACKA_GEN_RE.match(text)
+    m = MACKA_GEN_RE.match(normalize_command(text))
     if not m:
         return None
     arg = m.group(1) or ""
@@ -286,7 +288,7 @@ def parse_model_command(text: str) -> ModelCommand | None:
 
     Anything but a single argument shows the list, which also explains the usage.
     """
-    words = text.split()
+    words = normalize_command(text).split()
     if not words or words[0].lower() != "/model":
         return None
     return ModelCommand(slug=words[1] if len(words) == 2 else None)
@@ -300,7 +302,7 @@ class PromptCommand:
 
 def parse_prompt_command(text: str) -> PromptCommand | None:
     """Parse "/prompt <slug> <prompt>". Returns None for other commands."""
-    m = PROMPT_RE.match(text)
+    m = PROMPT_RE.match(normalize_command(text))
     return PromptCommand(slug=m[1], prompt=m[2] or None) if m else None
 
 
@@ -364,6 +366,7 @@ class TldrBot:
         sticker_packs: StickerPackUploader | None = None,  # None means /sticker is disabled
         sleep_random: Callable[[], float] = random.random,
         embeds: EmbedClient | None = None,  # None means links to posts aren't embedded
+        courses: CourseClient | None = None,
     ):
         self.cfg = cfg
         self.store = store
@@ -383,6 +386,7 @@ class TldrBot:
         # The texts of recent embed replies, oldest first, so they never get embedded themselves.
         self._embed_texts: dict[tuple[str, str], None] = {}  # (group id, text) of recent embeds
         self._pending_embeds = 0
+        self.courses = courses or CourseClient()
         self._tasks: set[asyncio.Task] = set()
         # Pack edits read the pack and upload a new one, so they take turns.
         self._sticker_lock = asyncio.Lock()
@@ -496,6 +500,9 @@ class TldrBot:
             case GroupMessage() if (gen := parse_macka_gen(event.text)) is not None:
                 log.info("/mackagen from %s in group %s", event.sender_name, event.group_id)
                 self._spawn(self.run_macka_gen(event, gen))
+            case GroupMessage() if (course_command := parse_course_command(event.body or "")) is not None:
+                log.info("/předmět from %s in group %s", event.sender_name, event.group_id)
+                self._spawn(self.run_course(event, course_command))
             case GroupMessage() if (model_command := parse_model_command(event.text)) is not None:
                 log.info("/model from %s in group %s", event.sender_name, event.group_id)
                 self._spawn(self.run_model(event, model_command))
@@ -671,6 +678,27 @@ class TldrBot:
             log.exception("Embedding %s%s failed", link.platform, link.path)
         finally:
             self._pending_embeds -= 1
+
+    async def run_course(self, msg: GroupMessage, command: CourseCommand) -> None:
+        try:
+            await self._run_course(msg, command)
+        except Exception:
+            log.exception("/předmět failed")
+
+    async def _run_course(self, msg: GroupMessage, command: CourseCommand) -> None:
+        if command.abbreviation is None:
+            await self.reply(msg, "Usage: /předmět <ZKRATKA>, for example /předmět IZP")
+            return
+        try:
+            names = await self.courses.lookup(command.abbreviation)
+        except CourseError as e:
+            log.error("Course lookup failed: %s", e)
+            await self.reply(msg, "Sorry, I couldn't fetch the FIT VUT course list right now.")
+            return
+        if names is None:
+            await self.reply(msg, f"I don't know a FIT VUT course abbreviated {command.abbreviation}.")
+            return
+        await self.reply(msg, f"{command.abbreviation.upper()}: {'; '.join(names)}")
 
     async def run_feature(self, msg: GroupMessage, command: FeatureCommand) -> None:
         try:

@@ -4,6 +4,7 @@ import json
 import unicodedata
 from dataclasses import asdict, dataclass
 
+from .commands import normalize_command
 from .llm import Choice
 from .signal_api import Attachment
 
@@ -156,7 +157,7 @@ def parse_react_command(text: str) -> ReactCommand | None:
       /react add <emoji> <topic>   add a rule, or add words to the topic of that emoji
       /react remove <emoji>        remove a rule
     """
-    words = text.split()
+    words = normalize_command(text).split()
     if not words or words[0].lower() != "/react":
         return None
     match [word.lower() if i == 0 else word for i, word in enumerate(words[1:])]:

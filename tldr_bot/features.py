@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 import httpx
 
+from .commands import normalize_command
+
 FEATURE_RE = re.compile(r"^\s*/feature(?:\s+(.*?))?\s*$", re.IGNORECASE | re.DOTALL)
 
 # Build sessions pick up open issues with this label.
@@ -31,7 +33,7 @@ class FeatureCommand:
 
 def parse_feature_command(text: str) -> FeatureCommand | None:
     """Parse "/feature <request>". Returns None for other commands."""
-    m = FEATURE_RE.match(text)
+    m = FEATURE_RE.match(normalize_command(text))
     return FeatureCommand(request=m[1] or None) if m else None
 
 
