@@ -6,7 +6,7 @@ import { runCodeTool, SandboxSession, type Runner } from "./sandbox.js";
 import { citationKey, fetchTool, findUrls, SourceLog, webSearchTool, type Source } from "./tools.js";
 
 export const MAX_STEPS = 8;
-export const TOTAL_TIMEOUT_MS = 240_000;
+export const TOTAL_TIMEOUT_MS = 420_000;
 export const MAX_QUESTION_CHARS = 2_000;
 export const MAX_SOURCES = 5;
 
