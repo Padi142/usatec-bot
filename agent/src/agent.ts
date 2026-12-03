@@ -6,8 +6,11 @@ import { runCodeTool, SandboxSession, type Runner } from "./sandbox.js";
 import { citationKey, fetchTool, findUrls, SourceLog, webSearchTool, type Source } from "./tools.js";
 import { toolOutputError, Trace } from "./trace.js";
 
-export const MAX_STEPS = 8;
+/** Model calls per question. Code work takes many, so the time limit is usually what ends it. */
+export const MAX_STEPS = 50;
 export const TOTAL_TIMEOUT_MS = 420_000;
+/** With this little time left, the next model call gets no tools and has to answer. */
+export const ANSWER_TIME_MS = 90_000;
 export const MAX_QUESTION_CHARS = 2_000;
 export const MAX_SOURCES = 5;
 /** How much of an upstream error, its response body included, a failure report shows. */
@@ -64,6 +67,9 @@ Answer:
 - Light Markdown is fine (bold, italic, lists, \`code\`). No headings or tables.
 - Say where a claim comes from by the site's name, like "(Wikipedia)", and say so when you're unsure or the sources disagree. Don't put URLs in the answer itself.
 - Finish with one last line "Sources: " followed by the URLs you relied on, separated by spaces. Leave the line out if you used none.`;
+
+export const LAST_STEP =
+  "You can't call tools any more. Write your answer now from what you found so far, and say what you couldn't finish.";
 
 const SOURCES_LINE = /^\s*\**sources?\**\s*:\**(.*)$/i;
 const MARKDOWN_LINK = /\[([^\]\n]*)\]\((https?:\/\/[^\s)]+)\)/gi;
@@ -148,8 +154,12 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
       instructions: instructions(search, sandbox !== undefined),
       tools,
       stopWhen: isStepCount(MAX_STEPS),
-      // The last step gets no tools, so the loop ends with an answer instead of a tool call.
-      prepareStep: ({ stepNumber }) => (stepNumber >= MAX_STEPS - 1 ? { activeTools: [] } : {}),
+      // The last step, or the first one with little time left, gets no tools and is told to
+      // answer, so the loop ends with an answer instead of a tool call or a timeout.
+      prepareStep: ({ stepNumber }) =>
+        stepNumber >= MAX_STEPS - 1 || trace.elapsed() >= TOTAL_TIMEOUT_MS - ANSWER_TIME_MS
+          ? { activeTools: [], instructions: `${instructions(search, sandbox !== undefined)}\n\n${LAST_STEP}` }
+          : {},
       maxRetries: 1,
       onLanguageModelCallStart: () => trace.start({ kind: "model" }),
       onLanguageModelCallEnd: ({ finishReason, usage, performance }) =>
@@ -165,7 +175,11 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
         abortSignal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
       const { answer, sources } = splitSources(result.text, log);
-      if (answer === "") throw new AskError("empty_answer", "The model returned no answer", { tools: trace.toolNames() }, trace);
+      if (answer === "") {
+        // Only lengths: the text could quote the question.
+        const wrote = `${result.text.trim().length} characters of text and ${result.reasoningText?.length ?? 0} of reasoning`;
+        throw new AskError("empty_answer", `The model returned no answer. Its last step wrote ${wrote}`, { tools: trace.toolNames() }, trace);
+      }
       return { answer, sources, search, model: modelId };
     } catch (err) {
       if (err instanceof AskError) throw err;

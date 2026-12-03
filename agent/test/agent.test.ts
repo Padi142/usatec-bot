@@ -1,7 +1,7 @@
 import { APICallError, RetryError } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
-import { describe, expect, it } from "vitest";
-import { AskError, createAsk } from "../src/agent.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ANSWER_TIME_MS, AskError, createAsk, LAST_STEP, MAX_STEPS, TOTAL_TIMEOUT_MS } from "../src/agent.js";
 
 const config = { baseURL: "http://llm.test/v1", apiKey: "k", defaultModel: "agentic", exaApiKey: undefined, startSandbox: undefined };
 
@@ -67,5 +67,53 @@ describe("createAsk", () => {
     const rejected = createAsk(config, failing(new Error("boom")))({ question: "q" });
     await expect(rejected).rejects.toBeInstanceOf(AskError);
     await expect(rejected).rejects.toMatchObject({ code: "model_error" });
+  });
+
+  describe("makes the model answer instead of calling tools forever", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    /** A model that calls fetch whenever it has tools, and answers once it has none. */
+    function toolHappy(onCall: () => void = () => {}) {
+      const calls: { tools: number; system: string }[] = [];
+      const model = new MockLanguageModelV4({
+        doGenerate: async ({ tools, prompt }) => {
+          onCall();
+          const system = prompt.find((m) => m.role === "system")?.content ?? "";
+          calls.push({ tools: tools?.length ?? 0, system: typeof system === "string" ? system : "" });
+          const done = (tools?.length ?? 0) === 0;
+          return {
+            content: done
+              ? [{ type: "text", text: "Here's what I found." }]
+              : [{ type: "tool-call", toolCallId: String(calls.length), toolName: "fetch", input: '{"url":"https://a.example/"}' }],
+            finishReason: done ? { unified: "stop", raw: "stop" } : { unified: "tool-calls", raw: "tool_calls" },
+            usage: {
+              inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
+              outputTokens: { total: 1, text: 1, reasoning: 0 },
+            },
+            warnings: [],
+          };
+        },
+      });
+      return { model, calls };
+    }
+
+    it("on the last step", async () => {
+      const { model, calls } = toolHappy();
+      await expect(createAsk(config, () => model)({ question: "q" })).resolves.toMatchObject({ answer: "Here's what I found." });
+      expect(calls).toHaveLength(MAX_STEPS);
+      expect(calls.at(-1)).toEqual({ tools: 0, system: expect.stringContaining(LAST_STEP) });
+      expect(calls[0]?.system).not.toContain(LAST_STEP);
+    });
+
+    it("when time is running out", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      // Each model call takes a minute.
+      const { model, calls } = toolHappy(() => vi.setSystemTime(Date.now() + 60_000));
+      await createAsk(config, () => model)({ question: "q" });
+      const lastWithTools = Math.ceil((TOTAL_TIMEOUT_MS - ANSWER_TIME_MS) / 60_000);
+      expect(calls.map((c) => c.tools > 0)).toEqual([...Array<boolean>(lastWithTools).fill(true), false]);
+    });
   });
 });

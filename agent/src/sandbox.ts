@@ -66,6 +66,7 @@ export function runCodeTool(session: SandboxSession) {
       "Run code in a fresh Linux sandbox with internet access, and get back what it printed. " +
       "Use it for calculations, data processing and checking how code behaves. Variables and files stay between calls. " +
       `Python has numpy, pandas and the usual data libraries, and pip works. A run has ${RUN_TIMEOUT_MS / 1000} s. ` +
+      "Python runs in a Jupyter kernel that already has an event loop: use top-level await, never asyncio.run(). " +
       "Print results: pictures and charts aren't returned.",
     inputSchema: z.object({
       language: z.enum(LANGUAGES).default("python"),
