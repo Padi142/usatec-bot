@@ -1,4 +1,4 @@
-import { APICallError } from "ai";
+import { APICallError, RetryError } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { describe, expect, it } from "vitest";
 import { AskError, createAsk } from "../src/agent.js";
@@ -46,6 +46,21 @@ describe("createAsk", () => {
       isRetryable: false,
     });
     await expect(createAsk(config, failing(error))({ question: "q" })).rejects.toMatchObject({ code: "tools_unsupported" });
+  });
+
+  it("reports the error behind a failed retry, not the retry", async () => {
+    const overloaded = new APICallError({
+      message: "Service Unavailable",
+      url: "http://llm.test/v1/chat/completions",
+      requestBodyValues: {},
+      statusCode: 503,
+      isRetryable: true,
+    });
+    const retried = new RetryError({ message: "Failed after 2 attempts", reason: "maxRetriesExceeded", errors: [overloaded, overloaded] });
+    await expect(createAsk(config, failing(retried))({ question: "q" })).rejects.toMatchObject({
+      code: "model_error",
+      upstream: { status: 503, type: "AI_APICallError", retries: 2, tools: [] },
+    });
   });
 
   it("reports other failures as model errors", async () => {

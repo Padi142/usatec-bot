@@ -1,5 +1,5 @@
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
-import { APICallError, isStepCount, ToolLoopAgent, type LanguageModel } from "ai";
+import { APICallError, isStepCount, RetryError, ToolLoopAgent, type LanguageModel } from "ai";
 import { z } from "zod";
 import { redact } from "./redact.js";
 import { runCodeTool, SandboxSession, type Runner } from "./sandbox.js";
@@ -25,8 +25,8 @@ export class AskError extends Error {
     readonly code: "tools_unsupported" | "timeout" | "model_error" | "empty_answer",
     /** Already safe to log, see redact. */
     message: string,
-    /** The upstream HTTP status and error type, for logs. */
-    readonly upstream: { status?: number; type?: string } = {},
+    /** The upstream HTTP status and error type, and the tools called before it, for logs. */
+    readonly upstream: { status?: number; type?: string; retries?: number; tools?: string[] } = {},
   ) {
     super(message);
     this.name = "AskError";
@@ -98,6 +98,11 @@ export function splitSources(text: string, log: SourceLog): { answer: string; so
   };
 }
 
+/** The error behind a RetryError, which the AI SDK throws once every retry of a model call failed. */
+function unwrap(err: unknown): { cause: unknown; retries?: number } {
+  return RetryError.isInstance(err) ? { cause: err.lastError, retries: err.errors.length } : { cause: err };
+}
+
 function isToolsUnsupported(err: unknown): boolean {
   if (!APICallError.isInstance(err)) return false;
   const status = err.statusCode ?? 0;
@@ -122,6 +127,8 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
       ...(config.exaApiKey !== undefined ? { web_search: webSearchTool(config.exaApiKey, log) } : {}),
       ...(sandbox ? { run_code: runCodeTool(sandbox) } : {}),
     };
+    // Tool names only, for logs: their inputs can hold the question.
+    const toolsCalled: string[] = [];
     const agent = new ToolLoopAgent({
       model: languageModel(modelId),
       instructions: instructions(search, sandbox !== undefined),
@@ -130,6 +137,9 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
       // The last step gets no tools, so the loop ends with an answer instead of a tool call.
       prepareStep: ({ stepNumber }) => (stepNumber >= MAX_STEPS - 1 ? { activeTools: [] } : {}),
       maxRetries: 1,
+      onStepEnd: ({ toolCalls }) => {
+        toolsCalled.push(...toolCalls.map((call) => call.toolName));
+      },
     });
     const timeout = AbortSignal.timeout(TOTAL_TIMEOUT_MS);
     try {
@@ -142,13 +152,16 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
       return { answer, sources, search, model: modelId };
     } catch (err) {
       if (err instanceof AskError) throw err;
+      const { cause, retries } = unwrap(err);
       const upstream = {
-        type: err instanceof Error ? err.name : typeof err,
-        ...(APICallError.isInstance(err) && err.statusCode !== undefined ? { status: err.statusCode } : {}),
+        type: cause instanceof Error ? cause.name : typeof cause,
+        ...(APICallError.isInstance(cause) && cause.statusCode !== undefined ? { status: cause.statusCode } : {}),
+        ...(retries !== undefined ? { retries } : {}),
+        tools: toolsCalled,
       };
       if (timeout.aborted) throw new AskError("timeout", `No answer within ${TOTAL_TIMEOUT_MS / 1000} s`, upstream);
-      if (isToolsUnsupported(err)) throw new AskError("tools_unsupported", `${modelId} can't use tools`, upstream);
-      throw new AskError("model_error", redact(err instanceof Error ? err.message : String(err)), upstream);
+      if (isToolsUnsupported(cause)) throw new AskError("tools_unsupported", `${modelId} can't use tools`, upstream);
+      throw new AskError("model_error", redact(cause instanceof Error ? cause.message : String(cause)), upstream);
     } finally {
       // Not awaited, so killing the sandbox doesn't hold up the answer.
       void sandbox?.close();

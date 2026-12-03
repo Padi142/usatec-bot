@@ -72,10 +72,10 @@ export function createHandler(ask: Ask, search: boolean, code: boolean) {
       send(res, 200, answer);
     } catch (err) {
       const error = err instanceof AskError ? err : new AskError("model_error", redact(String(err)), { type: err instanceof Error ? err.name : typeof err });
-      const { status, type } = error.upstream;
+      const { status, type, retries, tools } = error.upstream;
       console.error(
         `ask failed model=${parsed.data.model ?? "default"} code=${error.code} status=${status ?? "-"} type=${type ?? "-"} ` +
-          `ms=${Date.now() - started}`, // no upstream text: it can echo the question or a key
+          `tries=${retries ?? 1} tools=${tools?.join(",") || "-"} ms=${Date.now() - started}`, // no upstream text: it can echo the question or a key
       );
       if (!res.headersSent) send(res, STATUS[error.code], { error: error.code });
     } finally {
