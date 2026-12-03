@@ -1,7 +1,7 @@
 """/ask: answer a question with the web-research agent in agent/ (see its src/server.ts).
 
 The agent only ever gets the question text and a model slug: no chat history, no names,
-no secrets. It runs in its own container with nothing but the LLM and Exa keys.
+no secrets. It runs in its own container with nothing but the LLM, Exa and E2B keys.
 """
 
 import re

@@ -59,8 +59,8 @@ services:
       - agent
     restart: unless-stopped
 
-  # The /ask web-research agent. It gets only what it needs: the LLM endpoint and the Exa key,
-  # no Signal volume and no other secrets. The bot sends it nothing but the question.
+  # The /ask web-research agent. It gets only what it needs: the LLM endpoint and the Exa and
+  # E2B keys, no Signal volume and no other secrets. The bot sends it nothing but the question.
   agent:
     build: ./agent
     environment:
@@ -68,6 +68,7 @@ services:
       - LLM_BASE_URL=${LLM_BASE_URL:-https://llm.ai.e-infra.cz/v1}
       - ASK_MODEL=${ASK_MODEL:-agentic}
       - EXA_API_KEY=${EXA_API_KEY:-}
+      - E2B_API_KEY=${E2B_API_KEY:-}
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://localhost:8787/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
       interval: 30s

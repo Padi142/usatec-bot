@@ -2,7 +2,7 @@
  * The /ask web-research agent, for the bot on the compose network only.
  *
  *   POST /ask {question, model?} -> 200 {answer, sources: [{title, url}], search, model}
- *   GET /health                   -> 200 {ok: true, search}
+ *   GET /health                   -> 200 {ok: true, search, code}
  *
  * Errors are {error: code} with 400 (bad request), 413 (too big), 422 (tools_unsupported),
  * 429 (busy), 502 (model_error, empty_answer) or 504 (timeout).
@@ -12,6 +12,7 @@ import http from "node:http";
 import { pathToFileURL } from "node:url";
 import { AskError, AskRequest, createAsk, type Ask } from "./agent.js";
 import { redact } from "./redact.js";
+import { startE2bSandbox } from "./sandbox.js";
 
 const MAX_BODY_BYTES = 16 * 1024;
 /** Questions answered at once. The bot has its own limit too; this caps anything else on the network. */
@@ -43,10 +44,10 @@ async function readBody(req: http.IncomingMessage): Promise<string> {
 }
 
 /** The request handler, separate from listening so tests can drive it. */
-export function createHandler(ask: Ask, search: boolean) {
+export function createHandler(ask: Ask, search: boolean, code: boolean) {
   let running = 0;
   return async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
-    if (req.method === "GET" && req.url === "/health") return send(res, 200, { ok: true, search });
+    if (req.method === "GET" && req.url === "/health") return send(res, 200, { ok: true, search, code });
     if (req.url !== "/ask") return send(res, 404, { error: "not_found" });
     if (req.method !== "POST") return send(res, 405, { error: "method_not_allowed" });
 
@@ -91,14 +92,16 @@ function required(name: string): string {
 
 function main(): void {
   const exaApiKey = process.env["EXA_API_KEY"]?.trim() || undefined;
+  const e2bApiKey = process.env["E2B_API_KEY"]?.trim() || undefined;
   const ask = createAsk({
     baseURL: (process.env["LLM_BASE_URL"]?.trim() || "https://llm.ai.e-infra.cz/v1").replace(/\/+$/, ""),
     apiKey: required("LLM_API_KEY"),
     defaultModel: process.env["ASK_MODEL"]?.trim() || "agentic",
     exaApiKey,
+    startSandbox: e2bApiKey === undefined ? undefined : startE2bSandbox(e2bApiKey),
   });
   const port = Number(process.env["PORT"] ?? 8787);
-  const handler = createHandler(ask, exaApiKey !== undefined);
+  const handler = createHandler(ask, exaApiKey !== undefined, e2bApiKey !== undefined);
   http
     .createServer((req, res) => {
       handler(req, res).catch((err: unknown) => {
@@ -106,7 +109,12 @@ function main(): void {
         if (!res.headersSent) send(res, 500, { error: "internal" });
       });
     })
-    .listen(port, () => console.log(`ask agent listening on :${port}, web search ${exaApiKey ? "on" : "off (EXA_API_KEY is unset)"}`));
+    .listen(port, () =>
+      console.log(
+        `ask agent listening on :${port}, web search ${exaApiKey ? "on" : "off (EXA_API_KEY is unset)"}, ` +
+          `code sandbox ${e2bApiKey ? "on" : "off (E2B_API_KEY is unset)"}`,
+      ),
+    );
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) main();

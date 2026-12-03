@@ -1,0 +1,90 @@
+import { Sandbox } from "@e2b/code-interpreter";
+import { tool } from "ai";
+import { z } from "zod";
+import { redact } from "./redact.js";
+import { truncate } from "./text.js";
+
+export const MAX_OUTPUT_CHARS = 4_000;
+const RUN_TIMEOUT_MS = 30_000;
+/** E2B kills the sandbox after this, even if close() never runs. Longer than a whole question. */
+const SANDBOX_LIFETIME_MS = 120_000;
+
+export const LANGUAGES = ["python", "javascript", "bash"] as const;
+export type Language = (typeof LANGUAGES)[number];
+
+/** The part of an E2B sandbox the tool uses, so tests can fake it. */
+export type Runner = {
+  runCode(
+    code: string,
+    opts: { language: Language; timeoutMs: number },
+  ): Promise<{
+    logs: { stdout: string[]; stderr: string[] };
+    results: { text?: string | undefined }[];
+    error?: { name: string; value: string; traceback: string } | undefined;
+  }>;
+  kill(): Promise<unknown>;
+};
+
+/**
+ * An E2B sandbox without internet access, so code can't send the question anywhere, even if
+ * a web page talked the model into trying. It gets no environment variables either.
+ */
+export const startE2bSandbox = (apiKey: string) => (): Promise<Runner> =>
+  Sandbox.create({ apiKey, timeoutMs: SANDBOX_LIFETIME_MS, allowInternetAccess: false });
+
+/**
+ * One sandbox per question. It starts on the first run_code call, so questions that don't
+ * need code cost nothing, and later calls reuse it, keeping variables and files.
+ */
+export class SandboxSession {
+  #sandbox: Promise<Runner> | undefined;
+
+  constructor(private readonly start: () => Promise<Runner>) {}
+
+  get(): Promise<Runner> {
+    this.#sandbox ??= this.start();
+    return this.#sandbox;
+  }
+
+  /** Kill the sandbox, if one was started. Never throws. */
+  async close(): Promise<void> {
+    const sandbox = this.#sandbox;
+    this.#sandbox = undefined;
+    if (sandbox === undefined) return;
+    try {
+      await (await sandbox).kill();
+    } catch {
+      // It failed to start, or it's already gone. E2B kills it after SANDBOX_LIFETIME_MS anyway.
+    }
+  }
+}
+
+/** Run code in the question's sandbox and return what it printed. */
+export function runCodeTool(session: SandboxSession) {
+  return tool({
+    description:
+      "Run code in a fresh Linux sandbox with no internet access, and get back what it printed. " +
+      "Use it for calculations, data processing and checking how code behaves. Variables and files stay between calls. " +
+      "Python has numpy, pandas and the usual data libraries. Print results: pictures and charts aren't returned.",
+    inputSchema: z.object({
+      language: z.enum(LANGUAGES).default("python"),
+      code: z.string().min(1).max(20_000).describe("The code to run"),
+    }),
+    execute: async ({ language, code }) => {
+      try {
+        const sandbox = await session.get();
+        const run = await sandbox.runCode(code, { language, timeoutMs: RUN_TIMEOUT_MS });
+        const results = run.results.flatMap((r) => (r.text === undefined ? [] : [r.text]));
+        const error = run.error && `${run.error.name}: ${run.error.value}\n${run.error.traceback}`;
+        return {
+          stdout: truncate(run.logs.stdout.join(""), MAX_OUTPUT_CHARS),
+          stderr: truncate(run.logs.stderr.join(""), MAX_OUTPUT_CHARS),
+          ...(results.length > 0 ? { results: results.map((r) => truncate(r, MAX_OUTPUT_CHARS)) } : {}),
+          ...(error ? { error: truncate(error, MAX_OUTPUT_CHARS) } : {}),
+        };
+      } catch (err) {
+        return { error: `The sandbox failed: ${redact(err instanceof Error ? err.message : String(err))}` };
+      }
+    },
+  });
+}

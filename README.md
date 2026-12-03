@@ -66,11 +66,17 @@ first word only counts as a model when `/model` lists one by that name, so `/ask
 asks about Python with the default model, `ASK_MODEL` (by default the `agentic` alias). The model
 has to support tool calling; one that doesn't gets a "can't use tools" reply. A small agent built on
 the [AI SDK](https://ai-sdk.dev) answers it, in the `agent` container (see [`agent/`](agent/)), with
-two tools: Exa web search (`EXA_API_KEY`) and fetching a page's text. Without `EXA_API_KEY` it can
-only read pages, and the reply says so.
+three tools: Exa web search (`EXA_API_KEY`), fetching a page's text, and running code in an
+[E2B](https://e2b.dev) sandbox (`E2B_API_KEY`). Without `EXA_API_KEY` it can only read pages, and
+the reply says so. Without `E2B_API_KEY` it can't run code.
+
+Each question gets its own sandbox, started only when the model first runs code and killed when
+the answer is ready. It runs Python, JavaScript or bash, has no internet access and no keys, so
+code can't send the question anywhere. A run has 30 seconds, and the model sees at most 4000
+characters of its output. The code goes to E2B.
 
 The agent gets only the question: no chat history, names or other messages. Its container has only
-the LLM and Exa keys, and it isn't published on any port. It only fetches URLs from the question or its search
+the LLM, Exa and E2B keys, and it isn't published on any port. It only fetches URLs from the question or its search
 results (and where they redirect), never links found inside pages, so a page can't make it send the
 question elsewhere. It only fetches http(s) pages on public addresses, checked at connect time and again on every redirect, and reads at most 2 MB of a page.
 The bot researches one question at a time, each person can ask once a minute, questions can have
@@ -180,7 +186,7 @@ message as it arrives, photos included, to describe pictures and pick a reaction
 ```
 Signal  <-->  signal-cli-rest-api (docker, json-rpc mode)  <-- websocket/HTTP -->  tldr_bot  -->  llm.ai.e-infra.cz
                                                                                       |
-                                                                            SQLite, agent (/ask)  -->  e-INFRA, Exa, web pages
+                                                                            SQLite, agent (/ask)  -->  e-INFRA, Exa, E2B, web pages
 ```
 
 ## Setup

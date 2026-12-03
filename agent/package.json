@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "@ai-sdk/openai-compatible": "^3.0.96",
+    "@e2b/code-interpreter": "2.9.1",
     "ai": "^7.0.184",
     "html-to-text": "^10.0.1",
     "ipaddr.js": "^2.5.0",
