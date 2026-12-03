@@ -75,8 +75,14 @@ the answer is ready. It runs Python, JavaScript or bash, has internet access so 
 packages and download data, and has no keys. A run has 5 minutes, and the model sees at most 4000
 characters of its output. The code goes to E2B.
 
+With `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` set, the agent sends a report of every failed
+question to that Telegram chat. It says what failed and what that usually means, the model's own
+error message, and a timeline of every model call and tool run, with how long each took, how many
+tokens it used, and any tool errors. It never has the question, what the tools were given, or which
+sites were fetched. The model's error message can still quote something, so keep the chat private.
+
 The agent gets only the question: no chat history, names or other messages. Its container has only
-the LLM, Exa and E2B keys, and it isn't published on any port. It only fetches URLs from the question or its search
+the LLM, Exa and E2B keys and the Telegram token, and it isn't published on any port. It only fetches URLs from the question or its search
 results (and where they redirect), never links found inside pages. The sandbox has the whole
 internet, though, so a web page that tricks the model could get its code to send the question
 elsewhere, and code from anyone in the group runs online from your E2B account. It only fetches http(s) pages on public addresses, checked at connect time and again on every redirect, and reads at most 2 MB of a page.

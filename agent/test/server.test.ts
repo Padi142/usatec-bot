@@ -89,7 +89,7 @@ describe("handler", () => {
   afterEach(() => server?.close());
 
   async function start(ask: Ask): Promise<string> {
-    server = http.createServer(createHandler(ask, false, false));
+    server = http.createServer(createHandler(ask, { search: false, code: false, defaultModel: "agentic" }));
     await new Promise<void>((resolve) => server?.listen(0, "127.0.0.1", resolve));
     return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   }

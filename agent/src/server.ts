@@ -13,6 +13,7 @@ import { pathToFileURL } from "node:url";
 import { AskError, AskRequest, createAsk, type Ask } from "./agent.js";
 import { redact } from "./redact.js";
 import { startE2bSandbox } from "./sandbox.js";
+import { formatFailure, telegramNotifier, type Notify } from "./telegram.js";
 
 const MAX_BODY_BYTES = 16 * 1024;
 /** Questions answered at once. The bot has its own limit too; this caps anything else on the network. */
@@ -43,8 +44,14 @@ async function readBody(req: http.IncomingMessage): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-/** The request handler, separate from listening so tests can drive it. */
-export function createHandler(ask: Ask, search: boolean, code: boolean) {
+/**
+ * The request handler, separate from listening so tests can drive it. `notify` gets a report of
+ * every failed question. It isn't awaited, so a slow report never holds up the bot's reply.
+ */
+export function createHandler(
+  ask: Ask,
+  { search, code, defaultModel, notify }: { search: boolean; code: boolean; defaultModel: string; notify?: Notify | undefined },
+) {
   let running = 0;
   return async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
     if (req.method === "GET" && req.url === "/health") return send(res, 200, { ok: true, search, code });
@@ -73,10 +80,12 @@ export function createHandler(ask: Ask, search: boolean, code: boolean) {
     } catch (err) {
       const error = err instanceof AskError ? err : new AskError("model_error", redact(String(err)), { type: err instanceof Error ? err.name : typeof err });
       const { status, type, retries, tools } = error.upstream;
+      const ms = Date.now() - started;
       console.error(
         `ask failed model=${parsed.data.model ?? "default"} code=${error.code} status=${status ?? "-"} type=${type ?? "-"} ` +
-          `tries=${retries ?? 1} tools=${tools?.join(",") || "-"} ms=${Date.now() - started}`, // no upstream text: it can echo the question or a key
+          `tries=${retries ?? 1} tools=${tools?.join(",") || "-"} ms=${ms}`, // no upstream text: it can echo the question or a key
       );
+      void notify?.(formatFailure({ error, model: parsed.data.model ?? defaultModel, ms }));
       if (!res.headersSent) send(res, STATUS[error.code], { error: error.code });
     } finally {
       running--;
@@ -93,15 +102,19 @@ function required(name: string): string {
 function main(): void {
   const exaApiKey = process.env["EXA_API_KEY"]?.trim() || undefined;
   const e2bApiKey = process.env["E2B_API_KEY"]?.trim() || undefined;
+  const defaultModel = process.env["ASK_MODEL"]?.trim() || "agentic";
+  const telegramToken = process.env["TELEGRAM_BOT_TOKEN"]?.trim();
+  const telegramChat = process.env["TELEGRAM_CHAT_ID"]?.trim();
+  const notify = telegramToken && telegramChat ? telegramNotifier(telegramToken, telegramChat) : undefined;
   const ask = createAsk({
     baseURL: (process.env["LLM_BASE_URL"]?.trim() || "https://llm.ai.e-infra.cz/v1").replace(/\/+$/, ""),
     apiKey: required("LLM_API_KEY"),
-    defaultModel: process.env["ASK_MODEL"]?.trim() || "agentic",
+    defaultModel,
     exaApiKey,
     startSandbox: e2bApiKey === undefined ? undefined : startE2bSandbox(e2bApiKey),
   });
   const port = Number(process.env["PORT"] ?? 8787);
-  const handler = createHandler(ask, exaApiKey !== undefined, e2bApiKey !== undefined);
+  const handler = createHandler(ask, { search: exaApiKey !== undefined, code: e2bApiKey !== undefined, defaultModel, notify });
   http
     .createServer((req, res) => {
       handler(req, res).catch((err: unknown) => {
@@ -112,7 +125,8 @@ function main(): void {
     .listen(port, () =>
       console.log(
         `ask agent listening on :${port}, web search ${exaApiKey ? "on" : "off (EXA_API_KEY is unset)"}, ` +
-          `code sandbox ${e2bApiKey ? "on" : "off (E2B_API_KEY is unset)"}`,
+          `code sandbox ${e2bApiKey ? "on" : "off (E2B_API_KEY is unset)"}, ` +
+          `Telegram reports ${notify ? "on" : "off (TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is unset)"}`,
       ),
     );
 }

@@ -4,11 +4,14 @@ import { z } from "zod";
 import { redact } from "./redact.js";
 import { runCodeTool, SandboxSession, type Runner } from "./sandbox.js";
 import { citationKey, fetchTool, findUrls, SourceLog, webSearchTool, type Source } from "./tools.js";
+import { toolOutputError, Trace } from "./trace.js";
 
 export const MAX_STEPS = 8;
 export const TOTAL_TIMEOUT_MS = 420_000;
 export const MAX_QUESTION_CHARS = 2_000;
 export const MAX_SOURCES = 5;
+/** How much of an upstream error, its response body included, a failure report shows. */
+const MAX_DETAIL_CHARS = 600;
 
 export const AskRequest = z.strictObject({
   question: z.string().trim().min(1).max(MAX_QUESTION_CHARS),
@@ -27,6 +30,10 @@ export class AskError extends Error {
     message: string,
     /** The upstream HTTP status and error type, and the tools called before it, for logs. */
     readonly upstream: { status?: number; type?: string; retries?: number; tools?: string[] } = {},
+    /** What happened before the failure, for reports. */
+    readonly trace?: Trace,
+    /** The upstream error with its response body, redacted, for reports. */
+    readonly detail?: string,
   ) {
     super(message);
     this.name = "AskError";
@@ -103,6 +110,13 @@ function unwrap(err: unknown): { cause: unknown; retries?: number } {
   return RetryError.isInstance(err) ? { cause: err.lastError, retries: err.errors.length } : { cause: err };
 }
 
+/** The error's message and response body, which says what the provider didn't like, without keys. */
+function describe(err: unknown): string {
+  if (!(err instanceof Error)) return redact(String(err), MAX_DETAIL_CHARS);
+  const body = APICallError.isInstance(err) && err.responseBody ? `\n${err.responseBody}` : "";
+  return redact(`${err.message}${body}`, MAX_DETAIL_CHARS);
+}
+
 function isToolsUnsupported(err: unknown): boolean {
   if (!APICallError.isInstance(err)) return false;
   const status = err.statusCode ?? 0;
@@ -127,8 +141,8 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
       ...(config.exaApiKey !== undefined ? { web_search: webSearchTool(config.exaApiKey, log) } : {}),
       ...(sandbox ? { run_code: runCodeTool(sandbox) } : {}),
     };
-    // Tool names only, for logs: their inputs can hold the question.
-    const toolsCalled: string[] = [];
+    // Timings, tool names and errors only: tool inputs can hold the question.
+    const trace = new Trace();
     const agent = new ToolLoopAgent({
       model: languageModel(modelId),
       instructions: instructions(search, sandbox !== undefined),
@@ -137,9 +151,12 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
       // The last step gets no tools, so the loop ends with an answer instead of a tool call.
       prepareStep: ({ stepNumber }) => (stepNumber >= MAX_STEPS - 1 ? { activeTools: [] } : {}),
       maxRetries: 1,
-      onStepEnd: ({ toolCalls }) => {
-        toolsCalled.push(...toolCalls.map((call) => call.toolName));
-      },
+      onLanguageModelCallStart: () => trace.start({ kind: "model" }),
+      onLanguageModelCallEnd: ({ finishReason, usage, performance }) =>
+        trace.modelEnd(performance.responseTimeMs, finishReason, usage),
+      onToolExecutionStart: ({ toolCall }) => trace.start({ kind: "tool", name: toolCall.toolName }),
+      onToolExecutionEnd: ({ toolCall, toolExecutionMs, toolOutput }) =>
+        trace.toolEnd(toolCall.toolName, toolExecutionMs, toolOutputError(toolOutput)),
     });
     const timeout = AbortSignal.timeout(TOTAL_TIMEOUT_MS);
     try {
@@ -148,7 +165,7 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
         abortSignal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
       const { answer, sources } = splitSources(result.text, log);
-      if (answer === "") throw new AskError("empty_answer", "The model returned no answer");
+      if (answer === "") throw new AskError("empty_answer", "The model returned no answer", { tools: trace.toolNames() }, trace);
       return { answer, sources, search, model: modelId };
     } catch (err) {
       if (err instanceof AskError) throw err;
@@ -157,11 +174,12 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
         type: cause instanceof Error ? cause.name : typeof cause,
         ...(APICallError.isInstance(cause) && cause.statusCode !== undefined ? { status: cause.statusCode } : {}),
         ...(retries !== undefined ? { retries } : {}),
-        tools: toolsCalled,
+        tools: trace.toolNames(),
       };
-      if (timeout.aborted) throw new AskError("timeout", `No answer within ${TOTAL_TIMEOUT_MS / 1000} s`, upstream);
-      if (isToolsUnsupported(cause)) throw new AskError("tools_unsupported", `${modelId} can't use tools`, upstream);
-      throw new AskError("model_error", redact(cause instanceof Error ? cause.message : String(cause)), upstream);
+      const detail = describe(cause);
+      if (timeout.aborted) throw new AskError("timeout", `No answer within ${TOTAL_TIMEOUT_MS / 1000} s`, upstream, trace, detail);
+      if (isToolsUnsupported(cause)) throw new AskError("tools_unsupported", `${modelId} can't use tools`, upstream, trace, detail);
+      throw new AskError("model_error", redact(cause instanceof Error ? cause.message : String(cause)), upstream, trace, detail);
     } finally {
       // Not awaited, so killing the sandbox doesn't hold up the answer.
       void sandbox?.close();
