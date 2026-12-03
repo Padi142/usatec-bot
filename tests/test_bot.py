@@ -2565,7 +2565,7 @@ async def test_github_compare_with_and_without_token():
 async def test_llm_summarize_commits():
     def handler(request: httpx.Request):
         body = json.loads(request.content)
-        assert "What's new" in body["messages"][0]["content"]
+        assert "what changed in their chat bot" in body["messages"][0]["content"]
         assert body["messages"][1]["content"] == "<commits>\nAdd /weather\n</commits>"
         return httpx.Response(200, json={"choices": [{"message": {"content": "<think>ok</think>\nAdded /weather."}}]})
 
@@ -2651,6 +2651,18 @@ async def test_announce_falls_back_to_titles_when_the_summary_fails_or_stalls(mo
         await bot.announce_updates()
         [(_, text, _)] = bot.signal.sent
         assert text == "What's new:\n\n- Add /weather\n- Fix /tldr"
+
+
+async def test_announce_drops_a_heading_the_model_adds():
+    bot = announce_bot(allowed_groups=frozenset({GROUP}))
+    bot.store.set_setting(ANNOUNCED_COMMIT_PREFIX + GROUP, "sha1")
+
+    async def summarize_commits(commits, model):
+        return "**What's new**\n\n- /ask can run code"
+
+    bot.llm.summarize_commits = summarize_commits
+    await bot.announce_updates()
+    assert bot.signal.sent[0][1] == "What's new:\n\n- /ask can run code"
 
 
 async def test_announce_marks_a_capped_list_and_handles_unknown_commits():

@@ -8,7 +8,7 @@ import { toolOutputError, Trace } from "./trace.js";
 
 /** Model calls per question. Code work takes many, so the time limit is usually what ends it. */
 export const MAX_STEPS = 50;
-export const TOTAL_TIMEOUT_MS = 420_000;
+export const TOTAL_TIMEOUT_MS = 600_000;
 /** With this little time left, the next model call gets no tools and has to answer. */
 export const ANSWER_TIME_MS = 90_000;
 export const MAX_QUESTION_CHARS = 2_000;

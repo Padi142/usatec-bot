@@ -86,7 +86,7 @@ results (and where they redirect), never links found inside pages. The sandbox h
 internet, though, so a web page that tricks the model could get its code to send the question
 elsewhere, and code from anyone in the group runs online from your E2B account. It only fetches http(s) pages on public addresses, checked at connect time and again on every redirect, and reads at most 2 MB of a page.
 The bot researches one question at a time, each person can ask once a minute, questions can have
-up to 1000 characters, and an answer has 7 minutes. It shares the per-model limit with `/tldr` and
+up to 1000 characters, and an answer has 10 minutes. It shares the per-model limit with `/tldr` and
 `/prompt`. The question goes to e-INFRA, and its search terms to Exa.
 
 Signal doesn't render Markdown, so the bot turns the Markdown in LLM output (`/tldr`, `/prompt`, `/ask`

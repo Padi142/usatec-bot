@@ -357,6 +357,14 @@ def build_transcript(messages: list[ChatMessage], max_chars: int) -> tuple[str, 
     return "\n".join(lines), len(lines)
 
 
+def _without_heading(summary: str) -> str:
+    """The summary without a "What's new" title line, which the bot adds itself."""
+    first, _, rest = summary.strip().partition("\n")
+    if "what's new" in first.lower().replace("’", "'") and len(first) < 40:
+        return rest.strip()
+    return summary.strip()
+
+
 def _ask_error_reply(error: AgentError | TimeoutError, model: str) -> str:
     """What to tell the sender when /ask fails."""
     code = error.code if isinstance(error, AgentError) else "timeout"
@@ -494,7 +502,7 @@ class TldrBot:
             return None
         try:
             async with asyncio.timeout(ANNOUNCE_SUMMARY_TIMEOUT):
-                summary = await self.llm.summarize_commits(format_commit_messages(commits), self.current_model)
+                summary = _without_heading(await self.llm.summarize_commits(format_commit_messages(commits), self.current_model))
         except (LLMError, TimeoutError) as e:
             log.warning("Deploy summary failed, posting the commit titles instead: %s", e)
             summary = "\n".join(f"- {c.title}" for c in commits)
