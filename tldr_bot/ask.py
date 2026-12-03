@@ -22,8 +22,8 @@ MAX_QUESTION_CHARS = 1000
 COOLDOWN_SECONDS = 60
 # Questions answered at once, across all groups.
 MAX_PARALLEL_ASKS = 1
-# The agent gives up after 90 s; this leaves it time to say so.
-ASK_TIMEOUT = 100.0
+# The agent gives up after 240 s; this leaves it time to say so.
+ASK_TIMEOUT = 250.0
 MAX_SOURCES = 5
 
 

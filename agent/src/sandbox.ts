@@ -5,9 +5,9 @@ import { redact } from "./redact.js";
 import { truncate } from "./text.js";
 
 export const MAX_OUTPUT_CHARS = 4_000;
-const RUN_TIMEOUT_MS = 30_000;
+export const RUN_TIMEOUT_MS = 120_000;
 /** E2B kills the sandbox after this, even if close() never runs. Longer than a whole question. */
-const SANDBOX_LIFETIME_MS = 120_000;
+const SANDBOX_LIFETIME_MS = 300_000;
 
 export const LANGUAGES = ["python", "javascript", "bash"] as const;
 export type Language = (typeof LANGUAGES)[number];
@@ -26,11 +26,11 @@ export type Runner = {
 };
 
 /**
- * An E2B sandbox without internet access, so code can't send the question anywhere, even if
- * a web page talked the model into trying. It gets no environment variables either.
+ * An E2B sandbox with internet access, so code can install packages and download data. It gets
+ * no environment variables, so there are no keys in it for code to leak.
  */
 export const startE2bSandbox = (apiKey: string) => (): Promise<Runner> =>
-  Sandbox.create({ apiKey, timeoutMs: SANDBOX_LIFETIME_MS, allowInternetAccess: false });
+  Sandbox.create({ apiKey, timeoutMs: SANDBOX_LIFETIME_MS, allowInternetAccess: true });
 
 /**
  * One sandbox per question. It starts on the first run_code call, so questions that don't
@@ -63,9 +63,10 @@ export class SandboxSession {
 export function runCodeTool(session: SandboxSession) {
   return tool({
     description:
-      "Run code in a fresh Linux sandbox with no internet access, and get back what it printed. " +
+      "Run code in a fresh Linux sandbox with internet access, and get back what it printed. " +
       "Use it for calculations, data processing and checking how code behaves. Variables and files stay between calls. " +
-      "Python has numpy, pandas and the usual data libraries. Print results: pictures and charts aren't returned.",
+      `Python has numpy, pandas and the usual data libraries, and pip works. A run has ${RUN_TIMEOUT_MS / 1000} s. ` +
+      "Print results: pictures and charts aren't returned.",
     inputSchema: z.object({
       language: z.enum(LANGUAGES).default("python"),
       code: z.string().min(1).max(20_000).describe("The code to run"),
