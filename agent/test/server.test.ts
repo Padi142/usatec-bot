@@ -123,7 +123,7 @@ describe("handler", () => {
     });
     const response = await post(url, JSON.stringify({ question: "q" }));
     expect(response.status).toBe(status);
-    expect(await response.json()).toEqual({ error: code });
+    expect(await response.json()).toEqual({ error: code, report: expect.stringContaining(`Details: ${code}, agentic`) });
   });
 
   it("turns away requests past the concurrency limit", async () => {

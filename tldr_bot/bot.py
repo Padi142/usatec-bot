@@ -1340,7 +1340,10 @@ class TldrBot:
             answer = await self.agent.ask(question, model)
         except AgentError as e:
             log.error("/ask with %s failed: %s", model, e)
-            await self.reply(msg, _ask_error_reply(e, model))
+            if e.report:
+                log.error("/ask report:\n%s", e.report)
+            reply = _ask_error_reply(e, model)
+            await self.reply(msg, f"{reply}\n\n{e.report}" if e.report else reply)
             return
         finally:
             await self.signal.set_typing(msg.group_id, False)

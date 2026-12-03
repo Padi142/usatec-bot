@@ -136,6 +136,14 @@ async def test_agent_client_errors(response, code):
     assert e.value.code == code
 
 
+async def test_agent_client_keeps_the_agents_report():
+    response = httpx.Response(502, json={"error": "model_error", "report": " Details: model_error \n" + "x" * 3000})
+    with pytest.raises(AgentError) as e:
+        await client(lambda request: response).ask("q", "m")
+    assert e.value.report.startswith("Details: model_error \nxxx")
+    assert len(e.value.report) == ask_module.MAX_REPORT_CHARS + 1
+
+
 @pytest.mark.parametrize("exception, code", [
     (httpx.ConnectError("no route"), "unavailable"),
     (httpx.ReadTimeout("slow"), "timeout"),
@@ -212,6 +220,13 @@ async def test_ask_failures_are_explained(agent, text, expected):
     bot = make_bot()
     bot.agent = agent
     assert expected in await send_command(bot, text, 1)
+
+
+async def test_ask_failure_shows_the_agents_report():
+    bot = ask_bot()
+    bot.agent.error = AgentError("failed", "HTTP 502", "Details: model_error, agentic, 64.2 s")
+    reply = await send_command(bot, "/ask q", 1)
+    assert reply == "Sorry, I couldn't get an answer from agentic right now.\n\nDetails: model_error, agentic, 64.2 s"
 
 
 async def test_ask_mentions_missing_search():

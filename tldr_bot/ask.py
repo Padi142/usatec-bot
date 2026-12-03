@@ -71,10 +71,16 @@ class AskAnswer:
 AgentErrorCode = Literal["unavailable", "tools_unsupported", "timeout", "busy", "failed"]
 
 
+# A report longer than this is cut, so a broken agent can't make the bot post a wall of text.
+MAX_REPORT_CHARS = 2000
+
+
 class AgentError(Exception):
-    def __init__(self, code: AgentErrorCode, detail: str):
+    def __init__(self, code: AgentErrorCode, detail: str, report: str | None = None):
         super().__init__(f"{code}: {detail}")
         self.code = code
+        # What went wrong, from the agent, for the group. None when the agent didn't send one.
+        self.report = report
 
 
 _STATUS_CODES: dict[int, AgentErrorCode] = {422: "tools_unsupported", 429: "busy", 504: "timeout"}
@@ -98,8 +104,8 @@ class AgentClient:
         except httpx.HTTPError as e:
             raise AgentError("unavailable", f"{type(e).__name__}: {redact(str(e))}") from e
         if resp.status_code != 200:
-            # The agent only sends an error code, so the status says it all.
-            raise AgentError(_STATUS_CODES.get(resp.status_code, "failed"), f"HTTP {resp.status_code}")
+            # The status says which error it is. The agent may add a report of what went wrong.
+            raise AgentError(_STATUS_CODES.get(resp.status_code, "failed"), f"HTTP {resp.status_code}", _report(resp))
         try:
             data = resp.json()
             answer = data["answer"]
@@ -113,6 +119,18 @@ class AgentClient:
             return AskAnswer(answer.strip(), sources, bool(data.get("search")), str(data.get("model") or model))
         except (ValueError, KeyError, TypeError, AttributeError) as e:
             raise AgentError("failed", f"Malformed response: {type(e).__name__}") from e
+
+
+def _report(resp: httpx.Response) -> str | None:
+    """The report in an agent error response, or None."""
+    try:
+        report = resp.json().get("report")
+    except (ValueError, AttributeError):
+        return None
+    if not isinstance(report, str) or not report.strip():
+        return None
+    report = report.strip()
+    return report if len(report) <= MAX_REPORT_CHARS else report[:MAX_REPORT_CHARS] + "…"
 
 
 def format_answer(answer: AskAnswer, model_note: str | None) -> str:

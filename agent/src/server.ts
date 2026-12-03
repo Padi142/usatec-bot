@@ -5,7 +5,8 @@
  *   GET /health                   -> 200 {ok: true, search, code}
  *
  * Errors are {error: code} with 400 (bad request), 413 (too big), 422 (tools_unsupported),
- * 429 (busy), 502 (model_error, empty_answer) or 504 (timeout).
+ * 429 (busy), 502 (model_error, empty_answer) or 504 (timeout). Failed questions also have
+ * {report}: plain text saying what went wrong, which the bot posts in the group.
  */
 
 import http from "node:http";
@@ -13,7 +14,7 @@ import { pathToFileURL } from "node:url";
 import { AskError, AskRequest, createAsk, type Ask } from "./agent.js";
 import { redact } from "./redact.js";
 import { startE2bSandbox } from "./sandbox.js";
-import { formatFailure, telegramNotifier, type Notify } from "./telegram.js";
+import { formatFailure } from "./report.js";
 
 const MAX_BODY_BYTES = 16 * 1024;
 /** Questions answered at once. The bot has its own limit too; this caps anything else on the network. */
@@ -44,14 +45,8 @@ async function readBody(req: http.IncomingMessage): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-/**
- * The request handler, separate from listening so tests can drive it. `notify` gets a report of
- * every failed question. It isn't awaited, so a slow report never holds up the bot's reply.
- */
-export function createHandler(
-  ask: Ask,
-  { search, code, defaultModel, notify }: { search: boolean; code: boolean; defaultModel: string; notify?: Notify | undefined },
-) {
+/** The request handler, separate from listening so tests can drive it. */
+export function createHandler(ask: Ask, { search, code, defaultModel }: { search: boolean; code: boolean; defaultModel: string }) {
   let running = 0;
   return async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
     if (req.method === "GET" && req.url === "/health") return send(res, 200, { ok: true, search, code });
@@ -85,8 +80,8 @@ export function createHandler(
         `ask failed model=${parsed.data.model ?? "default"} code=${error.code} status=${status ?? "-"} type=${type ?? "-"} ` +
           `tries=${retries ?? 1} tools=${tools?.join(",") || "-"} ms=${ms}`, // no upstream text: it can echo the question or a key
       );
-      void notify?.(formatFailure({ error, model: parsed.data.model ?? defaultModel, ms }));
-      if (!res.headersSent) send(res, STATUS[error.code], { error: error.code });
+      const report = formatFailure(error, parsed.data.model ?? defaultModel, ms);
+      if (!res.headersSent) send(res, STATUS[error.code], { error: error.code, report });
     } finally {
       running--;
     }
@@ -103,9 +98,6 @@ function main(): void {
   const exaApiKey = process.env["EXA_API_KEY"]?.trim() || undefined;
   const e2bApiKey = process.env["E2B_API_KEY"]?.trim() || undefined;
   const defaultModel = process.env["ASK_MODEL"]?.trim() || "agentic";
-  const telegramToken = process.env["TELEGRAM_BOT_TOKEN"]?.trim();
-  const telegramChat = process.env["TELEGRAM_CHAT_ID"]?.trim();
-  const notify = telegramToken && telegramChat ? telegramNotifier(telegramToken, telegramChat) : undefined;
   const ask = createAsk({
     baseURL: (process.env["LLM_BASE_URL"]?.trim() || "https://llm.ai.e-infra.cz/v1").replace(/\/+$/, ""),
     apiKey: required("LLM_API_KEY"),
@@ -114,7 +106,7 @@ function main(): void {
     startSandbox: e2bApiKey === undefined ? undefined : startE2bSandbox(e2bApiKey),
   });
   const port = Number(process.env["PORT"] ?? 8787);
-  const handler = createHandler(ask, { search: exaApiKey !== undefined, code: e2bApiKey !== undefined, defaultModel, notify });
+  const handler = createHandler(ask, { search: exaApiKey !== undefined, code: e2bApiKey !== undefined, defaultModel });
   http
     .createServer((req, res) => {
       handler(req, res).catch((err: unknown) => {
@@ -125,8 +117,7 @@ function main(): void {
     .listen(port, () =>
       console.log(
         `ask agent listening on :${port}, web search ${exaApiKey ? "on" : "off (EXA_API_KEY is unset)"}, ` +
-          `code sandbox ${e2bApiKey ? "on" : "off (E2B_API_KEY is unset)"}, ` +
-          `Telegram reports ${notify ? "on" : "off (TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is unset)"}`,
+          `code sandbox ${e2bApiKey ? "on" : "off (E2B_API_KEY is unset)"}`,
       ),
     );
 }
