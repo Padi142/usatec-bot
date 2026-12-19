@@ -44,6 +44,9 @@ class Quote:
     """The message a reply quotes. Authors show up by UUID, number or both."""
     timestamp: int
     author_ids: tuple[str, ...]
+    # Its text as the reply carries it, with mention placeholders. Empty for a picture or sticker without text.
+    text: str = ""
+    mentions: list[Mention] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -139,7 +142,8 @@ def _quote(data: dict) -> Quote | None:
     quote = data.get("quote") or {}
     authors = tuple(a for a in (quote.get("authorUuid"), quote.get("authorNumber")) if isinstance(a, str) and a)
     if isinstance(quote.get("id"), int) and authors:
-        return Quote(quote["id"], authors)
+        text = quote.get("text")
+        return Quote(quote["id"], authors, text if isinstance(text, str) else "", _mentions(quote))
     return None
 
 

@@ -7,8 +7,9 @@ import { createHandler, MAX_CONCURRENT } from "../src/server.js";
 import { SourceLog } from "../src/tools.js";
 
 describe("AskRequest", () => {
-  it("accepts a question, with or without a model slug", () => {
+  it("accepts a question, with or without a model slug and context", () => {
     expect(AskRequest.parse({ question: "  Kolik je hodin?  " })).toEqual({ question: "Kolik je hodin?" });
+    expect(AskRequest.parse({ question: "q", context: " Pepa \n" }).context).toBe("Pepa");
     expect(AskRequest.parse({ question: "q", model: "glm-5.3" }).model).toBe("glm-5.3");
     expect(AskRequest.parse({ question: "q", model: "org/model:latest" }).model).toBe("org/model:latest");
   });
@@ -19,6 +20,8 @@ describe("AskRequest", () => {
     { question: "   " },
     { question: 42 },
     { question: "x".repeat(2001) },
+    { question: "q", context: "  " },
+    { question: "q", context: "x".repeat(4001) },
     { question: "q", model: "" },
     { question: "q", model: "has space" },
     { question: "q", model: "x".repeat(101) },
