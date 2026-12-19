@@ -32,7 +32,7 @@ from .features import (
     parse_feature_command,
 )
 from .kachna import KachnaClient, KachnaError, format_kachna, parse_kachna_command
-from .llm import QUICK_TIMEOUT, LLMClient, LLMError, ModelInfo
+from .llm import QUICK_TIMEOUT, LLMClient, LLMError, ModelInfo, ReplyContext
 from .reactions import (
     INSTRUCTIONS,
     MAX_DESCRIPTION_CHARS,
@@ -95,7 +95,7 @@ log = logging.getLogger(__name__)
 
 MACKA_RE = re.compile(r"^\s*/macka\s*$", re.IGNORECASE)
 MACKA_GEN_RE = re.compile(r"^\s*/mackagen(?:\s+(.*?))?\s*$", re.IGNORECASE | re.DOTALL)
-PROMPT_RE = re.compile(r"^\s*/prompt(?:\s+(\S+)(?:\s+(.*?))?)?\s*$", re.IGNORECASE | re.DOTALL)
+PROMPT_RE = re.compile(r"^\s*/prompt(?:\s+(.*?))?\s*$", re.IGNORECASE | re.DOTALL)
 
 # CET/CEST. The tzdata package is a dependency because slim Docker images
 # often ship without the system zoneinfo database.
@@ -141,6 +141,8 @@ MAX_PENDING_REACTIONS = 20
 MAX_STICKER_DESCRIPTIONS = 1000
 # A sticker whose picture couldn't be described is judged by its emoji alone for this long.
 STICKER_RETRY_AFTER = 3600.0
+# The most of a replied-to message's text that /prompt and /ask pass on, so a huge one can't blow up the request.
+MAX_REPLY_TEXT_CHARS = 2000
 
 # Images the bot sent itself, kept so /sticker works on replies to them. They don't
 # come back as events, so there's no attachment id to fetch them by later.
@@ -312,14 +314,16 @@ def parse_model_command(text: str) -> ModelCommand | None:
 
 @dataclass(frozen=True)
 class PromptCommand:
-    slug: str | None = None
-    prompt: str | None = None  # the command only runs with both, otherwise it shows the usage
+    text: str | None = None  # everything after /prompt, possibly starting with a model slug; None shows the usage
 
 
 def parse_prompt_command(text: str) -> PromptCommand | None:
-    """Parse "/prompt <slug> <prompt>". Returns None for other commands."""
+    """Parse "/prompt [slug] <prompt>". Returns None for other commands.
+
+    Whether the first word is a slug depends on the model list, see ask.split_model.
+    """
     m = PROMPT_RE.match(text)
-    return PromptCommand(slug=m[1], prompt=m[2] or None) if m else None
+    return PromptCommand(text=m[1] or None) if m else None
 
 
 def find_model(models: list[ModelInfo], slug: str) -> ModelInfo | None:
@@ -366,6 +370,40 @@ def build_transcript(messages: list[ChatMessage], max_chars: int) -> tuple[str, 
         total += len(line) + 1
     lines.reverse()
     return "\n".join(lines), len(lines)
+
+
+# Whitespace that ends a link for the agent's URL matcher too. Python's str.isspace() also
+# counts characters like U+0085, which the agent's matcher reads as part of a link.
+_LINK_SEPARATORS = " \t\n\r"
+
+
+def _whole_words(text: str, limit: int) -> str:
+    """At most limit characters of text, leaving out the word the limit would cut through.
+
+    Words end only at _LINK_SEPARATORS, so a link the limit cuts through is never kept as a shorter one.
+    """
+    if len(text) <= limit or text[limit] in _LINK_SEPARATORS:
+        return text[:limit]
+    return text[: max((text.rfind(c, 0, limit) for c in _LINK_SEPARATORS), default=-1) + 1].rstrip(_LINK_SEPARATORS)
+
+
+def reply_context(raw: str, text: str, picture: str | None) -> ReplyContext | None:
+    """A replied-to message as /prompt and /ask pass it on, cut to fit. None without text or a picture, like a sticker.
+
+    raw is its text as written and text the same with mentions rendered. Both are cut to
+    MAX_REPLY_TEXT_CHARS: text with "…", raw before the word the limit cuts through, so /ask
+    never takes the start of a cut link for a whole one. The picture description gets what
+    text leaves of MAX_REPLY_TEXT_CHARS.
+    """
+    text, raw = text.strip(), raw.strip(_LINK_SEPARATORS)
+    if len(text) > MAX_REPLY_TEXT_CHARS:
+        text = text[: MAX_REPLY_TEXT_CHARS - 1] + "…"
+    raw = _whole_words(raw, MAX_REPLY_TEXT_CHARS)
+    budget = min(MAX_DESCRIPTION_CHARS, MAX_REPLY_TEXT_CHARS - len(text))
+    picture = transcript_safe(picture)[:budget].strip() if picture else None
+    if not text and not picture:
+        return None
+    return ReplyContext(text, raw, picture or None)
 
 
 def _without_heading(summary: str) -> str:
@@ -433,7 +471,6 @@ class TldrBot:
         self.muni_courses = muni_courses or MuniCourseClient()
         self.kachna = kachna or KachnaClient()
         self.agent = agent
-        self._last_ask: dict[str, float] = {}  # sender id -> monotonic time of their last /ask
         self._asks_running = 0
         self._tasks: set[asyncio.Task] = set()
         # Pack edits read the pack and upload a new one, so they take turns.
@@ -1311,13 +1348,15 @@ class TldrBot:
             log.exception("/prompt failed")
 
     async def _run_prompt(self, msg: GroupMessage, command: PromptCommand) -> None:
-        if command.slug is None or command.prompt is None:
-            await self.reply(msg, "Usage: /prompt <slug> <prompt>\n/model lists the available slugs.")
+        if command.text is None:
+            await self.reply(
+                msg,
+                "Usage: /prompt <prompt>, or /prompt <slug> <prompt> to use another model.\n"
+                "/model lists the available slugs.",
+            )
             return
-        model = await self._resolve_model(msg, command.slug)
-        if model is None:
-            return
-        prompt = command.prompt  # keeps the narrowed type inside the lambda
+        slug, prompt = await self._split_model(command.text, "/prompt")
+        model = slug or self.current_model
         await self._one_per_model(msg, model, lambda: self._answer_prompt(msg, prompt, model))
 
     async def run_ask(self, msg: GroupMessage, command: AskCommand) -> None:
@@ -1342,31 +1381,20 @@ class TldrBot:
         if len(command.text) > ask.MAX_QUESTION_CHARS:
             await self.reply(msg, f"That question is too long, the limit is {ask.MAX_QUESTION_CHARS} characters.")
             return
-        # The guards run before any work, so a sender on cooldown or a busy bot costs no requests.
+        # The guards run before any work, so a busy bot costs no requests.
         # No await from the checks to the reservation below, so a burst can't slip through.
-        previous = self._last_ask.get(msg.sender_id)
-        now = time.monotonic()
-        if previous is not None and now - previous < ask.COOLDOWN_SECONDS:
-            await self.reply(msg, f"You can ask one question every {ask.COOLDOWN_SECONDS} seconds, try again later.")
-            return
         if self._asks_running >= ask.MAX_PARALLEL_ASKS:
             await self.reply(msg, "I'm researching another question, try again once it's done.")
             return
         if (busy := self._busy_ask_model(command.text)) is not None:
             await self.reply(msg, f"I'm still working on another request with {busy}, try again once it's done.")
             return
-        self._last_ask[msg.sender_id] = now
         self._asks_running += 1
         try:
             async with asyncio.timeout_at(deadline):
-                slug, question = await self._ask_model(command.text)
+                slug, question = await self._split_model(command.text, "/ask", ask.MODEL_SLUG_RE)
                 model = slug or self.cfg.ask_model
-                # Checked again: the model may have got busy during the lookup. The turn is
-                # given back before the reply, so a slow send can't cost it.
-                if model in self._busy_models:
-                    self._restore_ask_cooldown(msg.sender_id, previous)
-                    await self.reply(msg, f"I'm still working on another request with {model}, try again once it's done.")
-                    return
+                # The model may have got busy during the lookup, which _one_per_model checks again.
                 await self._one_per_model(msg, model, lambda: self._answer_ask(msg, question, model))
         except TimeoutError:
             log.error("/ask took over %ss", ask.ASK_TIMEOUT)
@@ -1389,30 +1417,40 @@ class TldrBot:
             return None
         return self.cfg.ask_model if self.cfg.ask_model in self._busy_models else None
 
-    def _restore_ask_cooldown(self, sender_id: str, previous: float | None) -> None:
-        """Give back a turn that ended in a "busy" reply."""
-        if previous is None:
-            self._last_ask.pop(sender_id, None)
-        else:
-            self._last_ask[sender_id] = previous
+    async def _split_model(
+        self, text: str, command: str, slug_re: re.Pattern[str] | None = None,
+    ) -> tuple[str | None, str]:
+        """A leading model slug and the rest of a /prompt or /ask. Without the model list, it's all the rest.
 
-    async def _ask_model(self, text: str) -> tuple[str | None, str]:
-        """A leading model slug and the question. Without the model list, it's all the question."""
+        Only slugs that fully match slug_re count, so a model the receiver would reject is never picked.
+        """
         if len(text.split(maxsplit=1)) < 2:
             return None, text
         try:
             async with asyncio.timeout(QUICK_TIMEOUT):
                 models = await self.llm.available_models()
         except (LLMError, TimeoutError) as e:
-            log.warning("Model list failed, reading /ask's first word as part of the question: %s", e)
+            log.warning("Model list failed, reading %s's first word as part of the text: %s", command, e)
             return None, text
-        return split_model(text, [m.slug for m in models if ask.MODEL_SLUG_RE.fullmatch(m.slug)])
+        return split_model(text, [m.slug for m in models if slug_re is None or slug_re.fullmatch(m.slug)])
+
+    def _reply_context(self, msg: GroupMessage) -> ReplyContext | None:
+        """The message msg replies to, for the model: its text and what its pictures show, without its author.
+
+        The picture description comes from the store. The bot's own messages aren't stored, so
+        their text comes from the quote alone.
+        """
+        quote = msg.quote
+        if quote is None:
+            return None
+        text = render_mentions(quote.text, quote.mentions, self.store.display_name)
+        return reply_context(quote.text, text, self.store.picture(msg.group_id, quote.author_ids, quote.timestamp))
 
     async def _answer_ask(self, msg: GroupMessage, question: str, model: str) -> None:
         assert self.agent is not None
         await self.signal.set_typing(msg.group_id, True)
         try:
-            answer = await self.agent.ask(question, model)
+            answer = await self.agent.ask(question, model, context=self._reply_context(msg))
         except AgentError as e:
             log.error("/ask with %s failed: %s", model, e)
             if e.report:
@@ -1428,7 +1466,7 @@ class TldrBot:
     async def _answer_prompt(self, msg: GroupMessage, prompt: str, model: str) -> None:
         await self.signal.set_typing(msg.group_id, True)
         try:
-            answer = await self.llm.prompt(prompt, model)
+            answer = await self.llm.prompt(prompt, model, context=self._reply_context(msg))
         except LLMError as e:
             log.error("LLM request failed: %s", e)
             await self.reply(msg, f"Sorry, I couldn't get a response from {model} right now.")

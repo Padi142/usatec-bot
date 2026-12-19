@@ -4,7 +4,8 @@ import asyncio
 import base64
 import json
 import logging
-from collections.abc import AsyncIterator
+import re
+from collections.abc import AsyncIterator, Callable
 from urllib.parse import parse_qs, urlsplit
 from dataclasses import dataclass, field
 
@@ -16,6 +17,10 @@ from .text_styles import markdown_to_styled
 log = logging.getLogger(__name__)
 
 MENTION_PLACEHOLDER = "￼"
+# Shown for a mentioned person whose name isn't known. Never their number.
+UNKNOWN_MENTION = "someone"
+# What signal-cli gives in place of a name when it has none: a phone number or a UUID.
+_IDENTIFIER_RE = re.compile(r"\+?[\s().-]*\d[\d\s().-]*|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -44,6 +49,9 @@ class Quote:
     """The message a reply quotes. Authors show up by UUID, number or both."""
     timestamp: int
     author_ids: tuple[str, ...]
+    # Its text as the reply carries it, with mention placeholders. Empty for a picture or sticker without text.
+    text: str = ""
+    mentions: list[Mention] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -139,7 +147,8 @@ def _quote(data: dict) -> Quote | None:
     quote = data.get("quote") or {}
     authors = tuple(a for a in (quote.get("authorUuid"), quote.get("authorNumber")) if isinstance(a, str) and a)
     if isinstance(quote.get("id"), int) and authors:
-        return Quote(quote["id"], authors)
+        text = quote.get("text")
+        return Quote(quote["id"], authors, text if isinstance(text, str) else "", _mentions(quote))
     return None
 
 
@@ -149,7 +158,8 @@ def _mentions(data: dict) -> list[Mention]:
             start=m.get("start", 0),
             length=m.get("length", 1),
             uuid=m.get("uuid", ""),
-            fallback=m.get("name") or m.get("number") or "someone",
+            # signal-cli may put the number or UUID in "name", which render_mentions leaves out.
+            fallback=m.get("name") or UNKNOWN_MENTION,
         )
         for m in data.get("mentions") or []
     ]
@@ -210,14 +220,30 @@ def parse_event(payload: dict) -> Event | None:
     )
 
 
-def render_mentions(text: str, mentions: list[Mention], name_for) -> str:
-    """Replace Signal's mention placeholder characters with @Name."""
+def mention_name(mention: Mention, name_for: Callable[[str], str | None]) -> str:
+    """A mentioned person's display name, or UNKNOWN_MENTION. Never a phone number or UUID.
+
+    A stored name can be a number too: a sender without a profile name is stored under their number.
+    """
+    for name in (name_for(mention.uuid), mention.fallback):
+        if name and not _IDENTIFIER_RE.fullmatch(name.strip()):
+            return name
+    return UNKNOWN_MENTION
+
+
+def render_mentions(text: str, mentions: list[Mention], name_for: Callable[[str], str | None]) -> str:
+    """Replace Signal's mention placeholder characters with @Name.
+
+    Signal counts mention offsets in UTF-16 code units, where an emoji takes two, so this works on UTF-16.
+    """
+    units = text.encode("utf-16-le")
+    placeholder = MENTION_PLACEHOLDER.encode("utf-16-le")
     for m in sorted(mentions, key=lambda m: m.start, reverse=True):
-        if text[m.start : m.start + m.length] != MENTION_PLACEHOLDER * m.length:
+        start, end = 2 * m.start, 2 * (m.start + m.length)
+        if m.start < 0 or m.length < 1 or units[start:end] != placeholder * m.length:
             continue
-        name = name_for(m.uuid) or m.fallback
-        text = text[: m.start] + f"@{name}" + text[m.start + m.length :]
-    return text
+        units = units[:start] + f"@{mention_name(m, name_for)}".encode("utf-16-le") + units[end:]
+    return units.decode("utf-16-le")
 
 
 def sent_timestamp(response: object) -> int | None:

@@ -154,6 +154,19 @@ class MessageStore:
         ).fetchone()
         return row[0] if row else None
 
+    def picture(self, group_id: str, sender_ids: tuple[str, ...], timestamp: int) -> str | None:
+        """What the vision model read in the pictures of a message one of sender_ids sent at timestamp, if stored.
+
+        Only by author: a message from someone else at the same time is never taken for it, even
+        when the quote names its author by number and the message is stored under their UUID.
+        """
+        placeholders = ", ".join("?" * len(sender_ids))
+        row = self._db.execute(
+            f"SELECT picture FROM messages WHERE group_id = ? AND timestamp = ? AND sender_id IN ({placeholders})",
+            (group_id, timestamp, *sender_ids),
+        ).fetchone()
+        return row[0] if row else None
+
     def stickers(self) -> list[PackSticker]:
         return [PackSticker(*row) for row in self._db.execute("SELECT id, image, emoji FROM stickers ORDER BY id")]
 

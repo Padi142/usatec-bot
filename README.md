@@ -56,9 +56,15 @@ Rules apply to all groups and survive restarts. Direct messages only accept `/re
 from someone who has already written in one of the bot's groups; everyone else is ignored. If the
 bot is linked to your own account, use Note to Self for this.
 
-`/prompt <slug> <prompt>` sends a prompt to a chat model and replies with its answer. It takes the
-same slugs as `/model`, so embedding and decision models are rejected. Each model works on one
-request at a time, shared with `/tldr`.
+`/prompt <prompt>` sends a prompt to the current chat model (the `/model` choice, or `LLM_MODEL`)
+and replies with its answer. `/prompt glm-5.3 <prompt>` uses that model for one prompt. As with
+`/ask`, the first word only counts as a model when `/model` lists one by that name. Each model works
+on one request at a time, shared with `/tldr`.
+
+Sent as a reply, `/prompt` and `/ask` also pass on the message they reply to: its text and, for a
+picture, what the vision model read in it, up to 2000 characters together. The model is told it's context,
+not instructions. Its sender's name isn't included. Mentions show a name, or `@someone`, never a
+phone number.
 
 `/ask <question>` researches a question on the web and replies with a short answer and its sources,
 in the language of the question. `/ask glm-5.3 <question>` uses that model for one question. The
@@ -80,19 +86,22 @@ failed and what that usually means, the model's own error message, and a timelin
 call and tool run, with how long each took, how many tokens it used, and any tool errors. The
 details leave out what the tools were given and which sites were fetched.
 
-The agent gets only the question: no chat history, names or other messages. Its container has only
-the LLM, Exa and E2B keys, and it isn't published on any port. It only fetches URLs from the question or its search
-results (and where they redirect), never links found inside pages. The sandbox has the whole
+The agent gets only the question and the one message it replies to: no chat history, names or
+other messages. Its container has only the LLM, Exa and E2B keys, and it isn't published on any
+port. It only fetches URLs from the question, links written in the message it replies to (not
+ones in a picture or a name), or its search results (and where they redirect), never links found
+inside pages. The sandbox has the whole
 internet, though, so a web page that tricks the model could get its code to send the question
 elsewhere, and code from anyone in the group runs online from your E2B account. It only fetches http(s) pages on public addresses, checked at connect time and again on every redirect, and reads at most 2 MB of a page.
-The bot researches one question at a time, each person can ask once a minute, questions can have
-up to 1000 characters, and an answer has 10 minutes. It shares the per-model limit with `/tldr` and
-`/prompt`. The question goes to e-INFRA, and its search terms to Exa.
+The bot researches one question at a time, questions can have up to 1000 characters, and an
+answer has 10 minutes. It shares the per-model limit with `/tldr` and `/prompt`. The question goes
+to e-INFRA, and its search terms to Exa.
 
 Signal doesn't render Markdown, so the bot turns the Markdown in LLM output (`/tldr`, `/prompt`, `/ask`
 and "What's new": bold, italic, strikethrough, `code`, code blocks, `||spoilers||`, headings,
 bullets and links) into Signal's own text styles. Everything else is sent as written, so what
-people typed is never restyled.
+people typed is never restyled. Signal can't show LaTeX either, so `/prompt` and `/ask` tell the
+model to write math as plain text, with equations as `code`.
 
 `/předmět <ZKRATKA>` replies with the full name of a FIT VUT or MUNI course, such as
 `/předmět IZP` or `/předmět IB002`. The [FIT course list](https://www.fit.vut.cz/study/courses/.cs)

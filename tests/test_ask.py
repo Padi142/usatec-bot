@@ -4,7 +4,7 @@ import json
 import httpx
 import pytest
 
-from tests.test_bot import GROUP, envelope, group_data, make_bot, send_command
+from tests.test_bot import GROUP, envelope, group_data, make_bot, quote, send_command, send_reply
 from tldr_bot import ask as ask_module
 from tldr_bot.ask import (
     AgentClient,
@@ -16,7 +16,8 @@ from tldr_bot.ask import (
     parse_ask_command,
     split_model,
 )
-from tldr_bot.llm import STATUS_URL, LLMClient, LLMError, ModelInfo, redact
+from tldr_bot.llm import STATUS_URL, LLMClient, LLMError, ModelInfo, ReplyContext, redact
+from tldr_bot.store import ChatMessage
 
 PY = Source("Python", "https://www.python.org/downloads/")
 
@@ -24,12 +25,14 @@ PY = Source("Python", "https://www.python.org/downloads/")
 class FakeAgent:
     def __init__(self, error=None, search=True):
         self.questions = []
+        self.contexts = []
         self.error = error
         self.search = search
         self.gate: asyncio.Event | None = None  # set to make asks hang until it's set
 
-    async def ask(self, question, model):
+    async def ask(self, question, model, context=None):
         self.questions.append((question, model))
+        self.contexts.append(context)
         if self.gate is not None:
             await self.gate.wait()
         if self.error:
@@ -104,7 +107,7 @@ def client(handler):
     return AgentClient("http://agent:8787", transport=httpx.MockTransport(handler))
 
 
-async def test_agent_client_sends_only_the_question_and_model():
+async def test_agent_client_sends_only_the_question_model_and_context():
     requests = []
 
     def handler(request):
@@ -120,6 +123,10 @@ async def test_agent_client_sends_only_the_question_and_model():
     assert answer == AskAnswer("Ahoj.", (Source("P", "https://p.example/"),), False, "glm")
     assert requests[0].url == "http://agent:8787/ask"
     assert json.loads(requests[0].content) == {"question": "Kolik je hodin?", "model": "glm"}
+    await client(handler).ask("Kdo to je?", "glm", context=ReplyContext("@Pepa", "\ufffc"))
+    assert json.loads(requests[1].content) == {
+        "question": "Kdo to je?", "model": "glm", "quote": {"text": "@Pepa", "raw": "\ufffc"},
+    }
 
 
 @pytest.mark.parametrize("response, code", [
@@ -184,7 +191,6 @@ async def test_ask_never_picks_a_model_the_agent_would_reject():
 
     bot.llm.available_models = available_models
     await send_command(bot, "/ask odd! hi", 1)
-    bot._last_ask.clear()  # past the cooldown
     await send_command(bot, f"/ask {'x' * 101} hi", 2)
     assert [model for _, model in bot.agent.questions] == ["agentic", "agentic"]
 
@@ -222,6 +228,23 @@ async def test_ask_failures_are_explained(agent, text, expected):
     assert expected in await send_command(bot, text, 1)
 
 
+async def test_ask_as_a_reply_passes_on_the_replied_message():
+    bot = ask_bot()
+    bot.store.add(ChatMessage(GROUP, "uuid-bob", "Bob", 5, "[attachment]"))
+    bot.store.set_picture(GROUP, "uuid-bob", 5, "A receipt for 420 Kč.")
+    await send_reply(bot, "/ask is that a lot?", 6, quote("", 5))
+    # Not stored, like the bot's own replies. The question limit is only for what was typed.
+    long_question = "x" * ask_module.MAX_QUESTION_CHARS
+    long_quote = "y " * 990 + "https://example.com/" + "p" * 100
+    await send_reply(bot, f"/ask {long_question}", 7, quote(long_quote, 10_001, uuid="uuid-bot"))
+    assert bot.agent.questions == [("is that a lot?", "agentic"), (long_question, "agentic")]
+    receipt, cut = bot.agent.contexts
+    assert receipt == ReplyContext("", "", "A receipt for 420 Kč.")
+    assert cut.text == long_quote[:1999] + "…"
+    # The link the limit cuts through is left out of the raw text, so the agent can't fetch part of it.
+    assert cut.raw == long_quote[:1979] and "https" not in cut.raw
+
+
 async def test_ask_failure_shows_the_agents_report():
     bot = ask_bot()
     bot.agent.error = AgentError("failed", "HTTP 502", "Details: model_error, agentic, 64.2 s")
@@ -248,14 +271,11 @@ async def test_ask_times_out(monkeypatch):
     assert typing == [True, False]
 
 
-async def test_ask_has_a_per_sender_cooldown():
+async def test_ask_has_no_per_sender_cooldown():
     bot = ask_bot()
     await send_command(bot, "/ask one", 1)
-    assert "try again later" in await send_command(bot, "/ask two", 2)
-    bot.handle(envelope(group_data("/ask three", ts=3), name="Bob", uuid="uuid-bob"))
-    for task in list(bot._tasks):
-        await task
-    assert [q for q, _ in bot.agent.questions] == ["one", "three"]
+    await send_command(bot, "/ask two", 2)
+    assert [q for q, _ in bot.agent.questions] == ["one", "two"]
 
 
 async def test_ask_answers_one_question_at_a_time():
@@ -272,20 +292,12 @@ async def test_ask_answers_one_question_at_a_time():
     assert [q for q, _ in bot.agent.questions] == ["first"]
 
 
-async def test_ask_shares_the_per_model_guard_and_a_busy_model_costs_no_cooldown():
+async def test_ask_shares_the_per_model_guard():
     bot = ask_bot()
     bot._busy_models.add("agentic")  # a /tldr or /prompt running on it
     assert "still working on another request with agentic" in await send_command(bot, "/ask q", 1)
     bot._busy_models.clear()
     assert "Python 3.15" in await send_command(bot, "/ask q", 2)
-
-
-async def test_a_sender_on_cooldown_costs_no_model_lookup():
-    bot = ask_bot()
-    lookups = count_model_lookups(bot)
-    await send_command(bot, "/ask glm-5.3 one?", 1)
-    assert "try again later" in await send_command(bot, "/ask glm-5.3 two?", 2)
-    assert len(lookups) == 1 and len(bot.agent.questions) == 1
 
 
 async def test_a_busy_bot_or_model_costs_no_model_lookup():
@@ -301,11 +313,25 @@ async def test_a_busy_bot_or_model_costs_no_model_lookup():
     assert lookups == [] and bot.agent.questions == []
 
 
-async def test_a_model_busy_after_the_lookup_gives_the_turn_back():
+async def test_a_model_that_gets_busy_during_the_lookup_is_reported():
     bot = ask_bot()
-    bot._busy_models.add("agentic")
-    # "python" might have been a free model, so this one needs the lookup to find out it isn't.
-    assert "still working on another request with agentic" in await send_command(bot, "/ask python news?", 1)
+    lookup = asyncio.Event()
+    available_models = bot.llm.available_models
+
+    async def slow_models():
+        await lookup.wait()
+        return await available_models()
+
+    bot.llm.available_models = slow_models
+    # "python" might be a model, so this waits for the lookup, which finds it isn't.
+    bot.handle(envelope(group_data("/ask python news?", ts=1)))
+    await asyncio.sleep(0.01)
+    bot._busy_models.add("agentic")  # a /tldr or /prompt starts on it meanwhile
+    lookup.set()
+    for task in list(bot._tasks):
+        await task
+    assert "still working on another request with agentic" in bot.signal.sent[-1][1]
+    assert bot.agent.questions == [] and bot._asks_running == 0
     bot._busy_models.clear()
     assert "Python 3.15" in await send_command(bot, "/ask python news?", 2)
 

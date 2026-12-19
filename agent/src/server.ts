@@ -1,8 +1,10 @@
 /**
  * The /ask web-research agent, for the bot on the compose network only.
  *
- *   POST /ask {question, model?} -> 200 {answer, sources: [{title, url}], search, model}
- *   GET /health                   -> 200 {ok: true, search, code}
+ *   POST /ask {question, quote?: {text?, raw?, picture?}, model?} -> 200 {answer, sources: [{title, url}], search, model}
+ *   GET /health -> 200 {ok: true, search, code}
+ *
+ * quote is the group chat message the question replies to, see AskRequest.
  *
  * Errors are {error: code} with 400 (bad request), 413 (too big), 422 (tools_unsupported),
  * 429 (busy), 502 (model_error, empty_answer) or 504 (timeout). Failed questions also have
@@ -16,7 +18,11 @@ import { redact } from "./redact.js";
 import { startE2bSandbox } from "./sandbox.js";
 import { formatFailure } from "./report.js";
 
-const MAX_BODY_BYTES = 16 * 1024;
+/**
+ * The bot sends at most 6000 characters: a 1000-character question, and a quote of 2000 in text,
+ * 2000 in raw and 1000 in picture. JSON takes at most 6 bytes for one (\u0001), so 36 KB.
+ */
+export const MAX_BODY_BYTES = 64 * 1024;
 /** Questions answered at once. The bot has its own limit too; this caps anything else on the network. */
 export const MAX_CONCURRENT = 2;
 

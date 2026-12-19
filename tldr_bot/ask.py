@@ -1,7 +1,8 @@
 """/ask: answer a question with the web-research agent in agent/ (see its src/server.ts).
 
-The agent only ever gets the question text and a model slug: no chat history, no names,
-no secrets. It runs in its own container with nothing but the LLM, Exa and E2B keys.
+The agent only ever gets the question text, the message it replies to (if any) and a model
+slug: no chat history, no names, no secrets. It runs in its own container with nothing but
+the LLM, Exa and E2B keys.
 """
 
 import re
@@ -11,16 +12,14 @@ from typing import Literal
 
 import httpx
 
-from .llm import redact
+from .llm import ReplyContext, redact
 
 ASK_RE = re.compile(r"^\s*/ask(?:\s+(.*?))?\s*$", re.IGNORECASE | re.DOTALL)
 
 # The model slugs the agent accepts (agent/src/agent.ts), so a stranger one is never picked.
 MODEL_SLUG_RE = re.compile(r"[A-Za-z0-9._:/-]{1,100}")
 MAX_QUESTION_CHARS = 1000
-# A sender's next question has to wait this long. Research takes many model calls.
-COOLDOWN_SECONDS = 60
-# Questions answered at once, across all groups.
+# Questions answered at once, across all groups. Research takes many model calls.
 MAX_PARALLEL_ASKS = 1
 # The agent gives up after 600 s; this leaves it time to say so.
 ASK_TIMEOUT = 610.0
@@ -95,10 +94,14 @@ class AgentClient:
     async def close(self) -> None:
         await self._http.aclose()
 
-    async def ask(self, question: str, model: str) -> AskAnswer:
-        """The agent's answer. Raises AgentError."""
+    async def ask(self, question: str, model: str, context: ReplyContext | None = None) -> AskAnswer:
+        """The agent's answer. context is the chat message the question replies to. Raises AgentError."""
+        body: dict[str, object] = {"question": question, "model": model}
+        if context is not None:
+            fields = {"text": context.text, "raw": context.raw, "picture": context.picture}
+            body["quote"] = {name: value for name, value in fields.items() if value}
         try:
-            resp = await self._http.post("/ask", json={"question": question, "model": model})
+            resp = await self._http.post("/ask", json=body)
         except httpx.TimeoutException as e:
             raise AgentError("timeout", type(e).__name__) from e
         except httpx.HTTPError as e:
