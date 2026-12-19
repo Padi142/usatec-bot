@@ -15,6 +15,7 @@ from PIL import Image
 
 from tldr_bot.bot import (
     ANNOUNCED_COMMIT_PREFIX,
+    MAX_REPLY_TEXT_CHARS,
     MAX_STICKER_SOURCE_BYTES,
     LOCAL_TZ,
     MAX_PENDING_REACTIONS,
@@ -23,6 +24,7 @@ from tldr_bot.bot import (
     TldrBot,
     TldrCommand,
     build_transcript,
+    reply_context,
     format_since,
     is_late_night,
     is_macka_command,
@@ -382,6 +384,11 @@ def test_render_mentions_never_shows_a_number_or_uuid():
     # A sender without a profile name is stored under their number.
     names = {"u1": "Bob", "u2": "+420 111 222"}
     assert render_mentions(text, mentions, names.get) == "hi @Bob, @someone and @Carol!"
+
+
+def test_render_mentions_keeps_names_without_digits():
+    mentions = [Mention(0, 1, "u1", "-"), Mention(2, 1, "u2", "R2-D2")]
+    assert render_mentions("￼ ￼", mentions, lambda _: None) == "@- @R2-D2"
 
 
 def test_render_mentions_counts_offsets_in_utf16():
@@ -2372,16 +2379,28 @@ async def test_upload_rate_limit(tmp_path):
         await uploader.upload([PackSticker(1, b"x", "😺")])
 
 
-def test_store_picture_falls_back_to_the_only_message_sent_at_that_time():
+def test_reply_context_shares_one_budget_between_text_and_picture():
+    context = reply_context("x" * 1500, "x" * 1500, "y" * 1000)
+    assert context.picture == "y" * (MAX_REPLY_TEXT_CHARS - 1500)
+    assert reply_context("x" * MAX_REPLY_TEXT_CHARS, "x" * MAX_REPLY_TEXT_CHARS, "A cat.").picture is None
+
+
+def test_reply_context_never_keeps_part_of_a_link_the_limit_cuts():
+    # The link ends right at the limit, followed by U+0085: whitespace to Python, part of the link to the agent.
+    url = "https://example.org/ab"
+    raw = "x " * ((MAX_REPLY_TEXT_CHARS - len(url)) // 2) + url + "\u0085suffix"
+    assert raw.index(url) + len(url) == MAX_REPLY_TEXT_CHARS
+    assert reply_context(raw, raw, None).raw == "x " * ((MAX_REPLY_TEXT_CHARS - len(url)) // 2 - 1) + "x"
+
+
+def test_store_picture_is_only_the_quoted_authors():
     store = MessageStore(":memory:", history_limit=100)
     store.add(ChatMessage(GROUP, "uuid-bob", "Bob", 5, "[attachment]"))
     store.set_picture(GROUP, "uuid-bob", 5, "A cat.")
-    # The quote names Bob only by number, but the message is stored under his UUID.
-    assert store.picture(GROUP, ("+420222",), 5) == "A cat."
-    assert store.picture(GROUP, ("+420222",), 6) is None
-    store.add(ChatMessage(GROUP, "uuid-carol", "Carol", 5, "in the same millisecond"))
-    assert store.picture(GROUP, ("+420222",), 5) is None
-    assert store.picture(GROUP, ("uuid-bob",), 5) == "A cat."
+    assert store.picture(GROUP, ("+420222", "uuid-bob"), 5) == "A cat."
+    # Alice's quoted message isn't stored, and Bob's from the same millisecond isn't it.
+    assert store.picture(GROUP, ("uuid-alice",), 5) is None
+    assert store.picture(GROUP, ("uuid-bob",), 6) is None
 
 
 def test_store_images_and_stickers():

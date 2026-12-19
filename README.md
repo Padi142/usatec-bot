@@ -61,8 +61,8 @@ and replies with its answer. `/prompt glm-5.3 <prompt>` uses that model for one 
 `/ask`, the first word only counts as a model when `/model` lists one by that name. Each model works
 on one request at a time, shared with `/tldr`.
 
-Sent as a reply, `/prompt` and `/ask` also pass on the message they reply to: up to 2000 characters
-of its text and, for a picture, what the vision model read in it. The model is told it's context,
+Sent as a reply, `/prompt` and `/ask` also pass on the message they reply to: its text and, for a
+picture, what the vision model read in it, up to 2000 characters together. The model is told it's context,
 not instructions. Its sender's name isn't included. Mentions show a name, or `@someone`, never a
 phone number.
 

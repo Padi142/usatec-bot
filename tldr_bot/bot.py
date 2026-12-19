@@ -372,11 +372,19 @@ def build_transcript(messages: list[ChatMessage], max_chars: int) -> tuple[str, 
     return "\n".join(lines), len(lines)
 
 
+# Whitespace that ends a link for the agent's URL matcher too. Python's str.isspace() also
+# counts characters like U+0085, which the agent's matcher reads as part of a link.
+_LINK_SEPARATORS = " \t\n\r"
+
+
 def _whole_words(text: str, limit: int) -> str:
-    """At most limit characters of text, leaving out the word the limit would cut through."""
-    if len(text) <= limit or text[limit].isspace():
+    """At most limit characters of text, leaving out the word the limit would cut through.
+
+    Words end only at _LINK_SEPARATORS, so a link the limit cuts through is never kept as a shorter one.
+    """
+    if len(text) <= limit or text[limit] in _LINK_SEPARATORS:
         return text[:limit]
-    return text[: max((i for i, c in enumerate(text[:limit]) if c.isspace()), default=0)]
+    return text[: max((text.rfind(c, 0, limit) for c in _LINK_SEPARATORS), default=-1) + 1].rstrip(_LINK_SEPARATORS)
 
 
 def reply_context(raw: str, text: str, picture: str | None) -> ReplyContext | None:
@@ -384,13 +392,15 @@ def reply_context(raw: str, text: str, picture: str | None) -> ReplyContext | No
 
     raw is its text as written and text the same with mentions rendered. Both are cut to
     MAX_REPLY_TEXT_CHARS: text with "…", raw before the word the limit cuts through, so /ask
-    never takes the start of a cut link for a whole one.
+    never takes the start of a cut link for a whole one. The picture description gets what
+    text leaves of MAX_REPLY_TEXT_CHARS.
     """
-    text, raw = text.strip(), raw.strip()
+    text, raw = text.strip(), raw.strip(_LINK_SEPARATORS)
     if len(text) > MAX_REPLY_TEXT_CHARS:
         text = text[: MAX_REPLY_TEXT_CHARS - 1] + "…"
     raw = _whole_words(raw, MAX_REPLY_TEXT_CHARS)
-    picture = transcript_safe(picture)[:MAX_DESCRIPTION_CHARS] if picture else None
+    budget = min(MAX_DESCRIPTION_CHARS, MAX_REPLY_TEXT_CHARS - len(text))
+    picture = transcript_safe(picture)[:budget].strip() if picture else None
     if not text and not picture:
         return None
     return ReplyContext(text, raw, picture or None)

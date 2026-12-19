@@ -20,7 +20,7 @@ MENTION_PLACEHOLDER = "￼"
 # Shown for a mentioned person whose name isn't known. Never their number.
 UNKNOWN_MENTION = "someone"
 # What signal-cli gives in place of a name when it has none: a phone number or a UUID.
-_IDENTIFIER_RE = re.compile(r"\+?[\d\s().-]+|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
+_IDENTIFIER_RE = re.compile(r"\+?[\s().-]*\d[\d\s().-]*|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
