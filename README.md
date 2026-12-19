@@ -156,6 +156,12 @@ doesn't pass `SOURCE_COMMIT` into the container, so there it's `master`: a resta
 image after new merges announces them early. With `ALLOWED_GROUPS` empty it announces nothing, so a linked personal
 account never broadcasts to every group it's in. Set `ANNOUNCE_UPDATES=false` to turn these announcements off.
 
+Every week the bot also tells the groups in `ALLOWED_GROUPS` when Shabbat begins, at Friday
+candle lighting (18 minutes before sunset in Prague), and when it ends, at Saturday nightfall
+(when the sun is 8.5° below the horizon). It only announces: everything keeps working during
+Shabbat. Each announcement is posted once, and one that would be more than 30 minutes late,
+for example after a deploy, is skipped. Set `ANNOUNCE_SHABBAT=false` to turn these off.
+
 `/sticker` as a reply to an image adds it to the sticker pack all groups share, and the bot
 replies with the new sticker. Tap it to install the pack. `/sticker 😺` gives the sticker an emoji;
 without one, the vision model picks an emoji for the picture, falling back to 🙂 if it can't.

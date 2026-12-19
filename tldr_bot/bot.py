@@ -57,6 +57,7 @@ from .reactions import (
     with_rule,
     without_rule,
 )
+from .shabbat import next_event
 from .signal_api import (
     DirectMessage,
     GroupDelete,
@@ -121,6 +122,15 @@ ANNOUNCE_TIMEOUT = 120.0
 # The summary gets less, so there's time left to send the commit titles instead.
 ANNOUNCE_SUMMARY_TIMEOUT = 60.0
 MAX_ANNOUNCEMENT_CHARS = 1500
+
+# The last Shabbat start or end announced, like "start 2026-12-18", so a restart never posts it again.
+SHABBAT_SETTING = "announced_shabbat"
+# The Shabbat announcer sleeps at most this long before it recomputes, so a clock jump or a
+# suspended host can't make it miss an event or post at the wrong time. Less than
+# shabbat.MAX_LATENESS, so a clock jumping forward mid-sleep still leaves time to post.
+SHABBAT_MAX_SLEEP = 600.0
+# How long it waits after an unexpected error, so a lasting one can't make it spin.
+SHABBAT_RETRY_DELAY = 60.0
 
 # The API key allows 4 parallel requests and summaries need them, so reactions run
 # one at a time. Past this many waiting, for example during an outage, new messages
@@ -436,6 +446,7 @@ class TldrBot:
 
     async def run(self) -> None:
         self._spawn(self.announce_updates())
+        self._spawn(self.announce_shabbat())
         self._spawn(self.convert_webp_stickers())
         async for payload in self.signal.events():
             try:
@@ -510,6 +521,41 @@ class TldrBot:
         if comparison.ahead_by > len(commits):
             header = f"What's new (the latest {len(commits)} of {comparison.ahead_by} changes):"
         return f"{header}\n\n{summary}"[:MAX_ANNOUNCEMENT_CHARS]
+
+    async def announce_shabbat(self) -> None:
+        """Tell the allowed groups when Shabbat starts and ends, every week, until cancelled. Never raises."""
+        if not self.cfg.announce_shabbat:
+            return
+        if not self.cfg.allowed_groups:
+            # A linked personal account sees every group, so never broadcast to all of them.
+            log.info("Skipping Shabbat announcements: ALLOWED_GROUPS is empty")
+            return
+        while True:
+            try:
+                while not self.signal.connected:
+                    await asyncio.sleep(1)
+                delay = await self._announce_shabbat_event(_now())
+            except Exception:
+                log.exception("Shabbat announcement failed")
+                delay = SHABBAT_RETRY_DELAY
+            await asyncio.sleep(delay)
+
+    async def _announce_shabbat_event(self, now: datetime) -> float:
+        """Announce the Shabbat start or end that's due at `now`, if any. Returns how long to sleep before checking again."""
+        event = next_event(now, self.store.setting(SHABBAT_SETTING))
+        wait = (event.at - now).total_seconds()
+        if wait > 0:
+            return min(wait, SHABBAT_MAX_SLEEP)
+        # Saved before sending, so a crash halfway through can't post it twice.
+        self.store.set_setting(SHABBAT_SETTING, event.key)
+        log.info("Announcing Shabbat %s", event.kind)
+        for group_id in sorted(self.cfg.allowed_groups):
+            try:
+                if await self.signal.send_group(group_id, event.message) is None:
+                    log.error("Signal didn't confirm the Shabbat announcement to group %s", group_id)
+            except Exception:
+                log.exception("Shabbat announcement to group %s failed", group_id)
+        return 0.0
 
     def handle(self, payload: dict) -> None:
         event = parse_event(payload)

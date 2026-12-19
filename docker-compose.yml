@@ -38,6 +38,7 @@ services:
       - ANNOUNCE_UPDATES=${ANNOUNCE_UPDATES:-}
       # Coolify fills this in with the commit it deployed.
       - SOURCE_COMMIT=${SOURCE_COMMIT:-}
+      - ANNOUNCE_SHABBAT=${ANNOUNCE_SHABBAT:-}
       - SIGNAL_CLI_DIR=/signal-cli
       - AGENT_URL=${AGENT_URL:-http://agent:8787}
       - ASK_MODEL=${ASK_MODEL:-agentic}
