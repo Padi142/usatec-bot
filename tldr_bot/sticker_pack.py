@@ -47,13 +47,26 @@ UPLOAD_CONCURRENCY = 8
 
 STICKER_RE = re.compile(r"^\s*/sticker(?:\s+(.*?))?\s*$", re.IGNORECASE | re.DOTALL)
 
+# Keyboards and models differ on the invisible variation selector: some send ⛽ with it, which the
+# emoji library rejects, others ❤ without it. With it removed, each emoji is one key here, which
+# maps to its fully qualified form, the one Unicode recommends sending.
+_VARIATION_SELECTOR = "\ufe0f"
+_FULLY_QUALIFIED = {
+    key.replace(_VARIATION_SELECTOR, ""): key
+    for key, data in emoji.EMOJI_DATA.items()
+    if data["status"] == emoji.STATUS["fully_qualified"]
+}
+
 
 def emoji_from_response(text: str) -> str | None:
-    """Exactly one emoji grapheme from a model response, ignoring surrounding whitespace."""
-    candidate = text.strip()
+    """Exactly one emoji grapheme from a model response or a command, in its fully qualified form.
+
+    Surrounding whitespace and the variation selectors the text has or lacks don't matter.
+    """
     # Unlike counting code points, this accepts flags, keycaps, skin tones and ZWJ sequences,
     # but rejects prose and multiple emoji.
-    return candidate if emoji.is_emoji(candidate) else None
+    # Selectors go first, so a stray one can't leave whitespace inside the emoji.
+    return _FULLY_QUALIFIED.get(text.replace(_VARIATION_SELECTOR, "").strip())
 
 
 @dataclass(frozen=True)
