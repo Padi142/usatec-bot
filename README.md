@@ -99,6 +99,10 @@ people typed is never restyled.
 is cached for up to a day. MUNI has no public list, so the bot asks each faculty's course page
 on [IS MU](https://is.muni.cz/predmety/) and caches each answer for a day. The reply links to each course's page. All command names also work without diacritics, so `/predmet IZP` works too.
 
+`/kachna` says whether [Kachna](https://su.fit.vut.cz/kachna/), the student club at FIT VUT, is
+open right now: in which mode, its hours and when it closes, or when it next opens. It asks the
+Kachna Online API and caches the answer for a minute. It never shows who set the state.
+
 `/macka` replies with a random cat picture from [kocicividea.cz](https://kocicividea.cz/).
 
 `/mackagen` generates a new cat with [nano-catana](https://research.kocicividea.cz/), using

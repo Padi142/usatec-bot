@@ -31,6 +31,7 @@ from .features import (
     issue_title,
     parse_feature_command,
 )
+from .kachna import KachnaClient, KachnaError, format_kachna, parse_kachna_command
 from .llm import QUICK_TIMEOUT, LLMClient, LLMError, ModelInfo
 from .reactions import (
     INSTRUCTIONS,
@@ -408,6 +409,7 @@ class TldrBot:
         courses: CourseClient | None = None,
         muni_courses: MuniCourseClient | None = None,
         agent: AgentClient | None = None,  # None means /ask is disabled
+        kachna: KachnaClient | None = None,
     ):
         self.cfg = cfg
         self.store = store
@@ -429,6 +431,7 @@ class TldrBot:
         self._pending_embeds = 0
         self.courses = courses or CourseClient()
         self.muni_courses = muni_courses or MuniCourseClient()
+        self.kachna = kachna or KachnaClient()
         self.agent = agent
         self._last_ask: dict[str, float] = {}  # sender id -> monotonic time of their last /ask
         self._asks_running = 0
@@ -591,6 +594,9 @@ class TldrBot:
             case GroupMessage() if (course_command := parse_course_command(command_body)) is not None:
                 log.info("/předmět from %s in group %s", event.sender_name, event.group_id)
                 self._spawn(self.run_course(event, course_command))
+            case GroupMessage() if parse_kachna_command(command_body) is not None:
+                log.info("/kachna from %s in group %s", event.sender_name, event.group_id)
+                self._spawn(self.run_kachna(event))
             case GroupMessage() if (model_command := parse_model_command(command_text)) is not None:
                 log.info("/model from %s in group %s", event.sender_name, event.group_id)
                 self._spawn(self.run_model(event, model_command))
@@ -810,6 +816,18 @@ class TldrBot:
         if len(courses) > MAX_COURSE_NAMES:
             lines.append("• …")
         await self.reply(msg, "\n".join(lines))
+
+    async def run_kachna(self, msg: GroupMessage) -> None:
+        """Reply with whether Kachna is open. Never raises."""
+        try:
+            try:
+                text = format_kachna(await self.kachna.status(), _now())
+            except KachnaError as e:
+                log.error("Kachna status failed: %s", e)
+                text = "Sorry, I couldn't check Kachna right now."
+            await self.reply(msg, text)
+        except Exception:
+            log.exception("/kachna failed")
 
     async def run_feature(self, msg: GroupMessage, command: FeatureCommand) -> None:
         try:
