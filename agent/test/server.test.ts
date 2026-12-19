@@ -3,13 +3,17 @@ import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { AskError, AskRequest, LINK_REMOVED, splitSources, type Ask } from "../src/agent.js";
 import { redact } from "../src/redact.js";
-import { createHandler, MAX_CONCURRENT } from "../src/server.js";
+import { createHandler, MAX_BODY_BYTES, MAX_CONCURRENT } from "../src/server.js";
 import { SourceLog } from "../src/tools.js";
 
 describe("AskRequest", () => {
-  it("accepts a question, with or without a model slug and context", () => {
+  it("accepts a question, with or without a model slug and a quote", () => {
     expect(AskRequest.parse({ question: "  Kolik je hodin?  " })).toEqual({ question: "Kolik je hodin?" });
-    expect(AskRequest.parse({ question: "q", context: " Pepa \n" }).context).toBe("Pepa");
+    expect(AskRequest.parse({ question: "q", quote: { text: " Pepa \n", raw: "Pepa", picture: "A cat." } }).quote).toEqual({
+      text: "Pepa",
+      raw: "Pepa",
+      picture: "A cat.",
+    });
     expect(AskRequest.parse({ question: "q", model: "glm-5.3" }).model).toBe("glm-5.3");
     expect(AskRequest.parse({ question: "q", model: "org/model:latest" }).model).toBe("org/model:latest");
   });
@@ -20,8 +24,9 @@ describe("AskRequest", () => {
     { question: "   " },
     { question: 42 },
     { question: "x".repeat(2001) },
-    { question: "q", context: "  " },
-    { question: "q", context: "x".repeat(4001) },
+    { question: "q", quote: "Pepa" },
+    { question: "q", quote: { text: "x".repeat(4001) } },
+    { question: "q", quote: { author: "Pepa" } },
     { question: "q", model: "" },
     { question: "q", model: "has space" },
     { question: "q", model: "x".repeat(101) },
@@ -111,9 +116,18 @@ describe("handler", () => {
     const url = await start(ok);
     expect((await post(url, "{")).status).toBe(400);
     expect((await post(url, JSON.stringify({ question: "q", extra: 1 }))).status).toBe(400);
-    expect((await post(url, JSON.stringify({ question: "x".repeat(20_000) }))).status).toBe(413);
+    expect((await post(url, JSON.stringify({ question: "x".repeat(MAX_BODY_BYTES) }))).status).toBe(413);
     expect((await fetch(`${url}/ask`)).status).toBe(405);
     expect((await fetch(`${url}/health`)).status).toBe(200);
+  });
+
+  it("fits the bot's longest request, even when JSON escapes every character", async () => {
+    const url = await start(ok);
+    // The bot's limits: 1000 characters of question, 2000 of quoted text and raw text, 1000 of picture.
+    const worst = (n: number) => "\u0001".repeat(n);
+    const body = JSON.stringify({ question: worst(1000), quote: { text: worst(2000), raw: worst(2000), picture: worst(1000) } });
+    expect(Buffer.byteLength(body)).toBeGreaterThan(32 * 1024);
+    expect((await post(url, body)).status).toBe(200);
   });
 
   it.each([

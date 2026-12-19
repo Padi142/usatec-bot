@@ -16,7 +16,7 @@ from tldr_bot.ask import (
     parse_ask_command,
     split_model,
 )
-from tldr_bot.llm import STATUS_URL, LLMClient, LLMError, ModelInfo, redact
+from tldr_bot.llm import STATUS_URL, LLMClient, LLMError, ModelInfo, ReplyContext, redact
 from tldr_bot.store import ChatMessage
 
 PY = Source("Python", "https://www.python.org/downloads/")
@@ -123,8 +123,10 @@ async def test_agent_client_sends_only_the_question_model_and_context():
     assert answer == AskAnswer("Ahoj.", (Source("P", "https://p.example/"),), False, "glm")
     assert requests[0].url == "http://agent:8787/ask"
     assert json.loads(requests[0].content) == {"question": "Kolik je hodin?", "model": "glm"}
-    await client(handler).ask("Kdo to je?", "glm", context="Pepa")
-    assert json.loads(requests[1].content) == {"question": "Kdo to je?", "model": "glm", "context": "Pepa"}
+    await client(handler).ask("Kdo to je?", "glm", context=ReplyContext("@Pepa", "\ufffc"))
+    assert json.loads(requests[1].content) == {
+        "question": "Kdo to je?", "model": "glm", "quote": {"text": "@Pepa", "raw": "\ufffc"},
+    }
 
 
 @pytest.mark.parametrize("response, code", [
@@ -233,11 +235,14 @@ async def test_ask_as_a_reply_passes_on_the_replied_message():
     await send_reply(bot, "/ask is that a lot?", 6, quote("", 5))
     # Not stored, like the bot's own replies. The question limit is only for what was typed.
     long_question = "x" * ask_module.MAX_QUESTION_CHARS
-    await send_reply(bot, f"/ask {long_question}", 7, quote("y" * 5000, 10_001, uuid="uuid-bot"))
+    long_quote = "y " * 990 + "https://example.com/" + "p" * 100
+    await send_reply(bot, f"/ask {long_question}", 7, quote(long_quote, 10_001, uuid="uuid-bot"))
     assert bot.agent.questions == [("is that a lot?", "agentic"), (long_question, "agentic")]
-    assert bot.agent.contexts == [
-        "[picture, as a vision model read it: A receipt for 420 Kč.]", "y" * 1999 + "…",
-    ]
+    receipt, cut = bot.agent.contexts
+    assert receipt == ReplyContext("", "", "A receipt for 420 Kč.")
+    assert cut.text == long_quote[:1999] + "…"
+    # The link the limit cuts through is left out of the raw text, so the agent can't fetch part of it.
+    assert cut.raw == long_quote[:1979] and "https" not in cut.raw
 
 
 async def test_ask_failure_shows_the_agents_report():
@@ -308,11 +313,25 @@ async def test_a_busy_bot_or_model_costs_no_model_lookup():
     assert lookups == [] and bot.agent.questions == []
 
 
-async def test_a_model_busy_after_the_lookup_is_reported():
+async def test_a_model_that_gets_busy_during_the_lookup_is_reported():
     bot = ask_bot()
-    bot._busy_models.add("agentic")
-    # "python" might have been a free model, so this one needs the lookup to find out it isn't.
-    assert "still working on another request with agentic" in await send_command(bot, "/ask python news?", 1)
+    lookup = asyncio.Event()
+    available_models = bot.llm.available_models
+
+    async def slow_models():
+        await lookup.wait()
+        return await available_models()
+
+    bot.llm.available_models = slow_models
+    # "python" might be a model, so this waits for the lookup, which finds it isn't.
+    bot.handle(envelope(group_data("/ask python news?", ts=1)))
+    await asyncio.sleep(0.01)
+    bot._busy_models.add("agentic")  # a /tldr or /prompt starts on it meanwhile
+    lookup.set()
+    for task in list(bot._tasks):
+        await task
+    assert "still working on another request with agentic" in bot.signal.sent[-1][1]
+    assert bot.agent.questions == [] and bot._asks_running == 0
     bot._busy_models.clear()
     assert "Python 3.15" in await send_command(bot, "/ask python news?", 2)
 

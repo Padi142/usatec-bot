@@ -32,7 +32,7 @@ from .features import (
     parse_feature_command,
 )
 from .kachna import KachnaClient, KachnaError, format_kachna, parse_kachna_command
-from .llm import QUICK_TIMEOUT, LLMClient, LLMError, ModelInfo
+from .llm import QUICK_TIMEOUT, LLMClient, LLMError, ModelInfo, ReplyContext
 from .reactions import (
     INSTRUCTIONS,
     MAX_DESCRIPTION_CHARS,
@@ -141,8 +141,8 @@ MAX_PENDING_REACTIONS = 20
 MAX_STICKER_DESCRIPTIONS = 1000
 # A sticker whose picture couldn't be described is judged by its emoji alone for this long.
 STICKER_RETRY_AFTER = 3600.0
-# The most of a replied-to message that /prompt and /ask pass on, so a huge one can't blow up the request.
-MAX_REPLY_CONTEXT_CHARS = 2000
+# The most of a replied-to message's text that /prompt and /ask pass on, so a huge one can't blow up the request.
+MAX_REPLY_TEXT_CHARS = 2000
 
 # Images the bot sent itself, kept so /sticker works on replies to them. They don't
 # come back as events, so there's no attachment id to fetch them by later.
@@ -372,18 +372,28 @@ def build_transcript(messages: list[ChatMessage], max_chars: int) -> tuple[str, 
     return "\n".join(lines), len(lines)
 
 
-def reply_context(text: str, picture: str | None) -> str | None:
-    """A replied-to message as /prompt and /ask pass it on: its text, then what its pictures show.
+def _whole_words(text: str, limit: int) -> str:
+    """At most limit characters of text, leaving out the word the limit would cut through."""
+    if len(text) <= limit or text[limit].isspace():
+        return text[:limit]
+    return text[: max((i for i, c in enumerate(text[:limit]) if c.isspace()), default=0)]
 
-    Cut to MAX_REPLY_CONTEXT_CHARS. None when it has neither, like a sticker.
+
+def reply_context(raw: str, text: str, picture: str | None) -> ReplyContext | None:
+    """A replied-to message as /prompt and /ask pass it on, cut to fit. None without text or a picture, like a sticker.
+
+    raw is its text as written and text the same with mentions rendered. Both are cut to
+    MAX_REPLY_TEXT_CHARS: text with "…", raw before the word the limit cuts through, so /ask
+    never takes the start of a cut link for a whole one.
     """
-    parts = [text.strip()] if text.strip() else []
-    if picture:
-        parts.append(f"[picture, as a vision model read it: {transcript_safe(picture)}]")
-    context = "\n".join(parts)
-    if not context:
+    text, raw = text.strip(), raw.strip()
+    if len(text) > MAX_REPLY_TEXT_CHARS:
+        text = text[: MAX_REPLY_TEXT_CHARS - 1] + "…"
+    raw = _whole_words(raw, MAX_REPLY_TEXT_CHARS)
+    picture = transcript_safe(picture)[:MAX_DESCRIPTION_CHARS] if picture else None
+    if not text and not picture:
         return None
-    return context if len(context) <= MAX_REPLY_CONTEXT_CHARS else context[: MAX_REPLY_CONTEXT_CHARS - 1] + "…"
+    return ReplyContext(text, raw, picture or None)
 
 
 def _without_heading(summary: str) -> str:
@@ -1374,10 +1384,7 @@ class TldrBot:
             async with asyncio.timeout_at(deadline):
                 slug, question = await self._split_model(command.text, "/ask", ask.MODEL_SLUG_RE)
                 model = slug or self.cfg.ask_model
-                # Checked again: the model may have got busy during the lookup.
-                if model in self._busy_models:
-                    await self.reply(msg, f"I'm still working on another request with {model}, try again once it's done.")
-                    return
+                # The model may have got busy during the lookup, which _one_per_model checks again.
                 await self._one_per_model(msg, model, lambda: self._answer_ask(msg, question, model))
         except TimeoutError:
             log.error("/ask took over %ss", ask.ASK_TIMEOUT)
@@ -1417,7 +1424,7 @@ class TldrBot:
             return None, text
         return split_model(text, [m.slug for m in models if slug_re is None or slug_re.fullmatch(m.slug)])
 
-    def _reply_context(self, msg: GroupMessage) -> str | None:
+    def _reply_context(self, msg: GroupMessage) -> ReplyContext | None:
         """The message msg replies to, for the model: its text and what its pictures show, without its author.
 
         The picture description comes from the store. The bot's own messages aren't stored, so
@@ -1427,7 +1434,7 @@ class TldrBot:
         if quote is None:
             return None
         text = render_mentions(quote.text, quote.mentions, self.store.display_name)
-        return reply_context(text, self.store.picture(msg.group_id, quote.author_ids, quote.timestamp))
+        return reply_context(quote.text, text, self.store.picture(msg.group_id, quote.author_ids, quote.timestamp))
 
     async def _answer_ask(self, msg: GroupMessage, question: str, model: str) -> None:
         assert self.agent is not None

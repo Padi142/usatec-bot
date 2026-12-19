@@ -12,7 +12,7 @@ from typing import Literal
 
 import httpx
 
-from .llm import redact
+from .llm import ReplyContext, redact
 
 ASK_RE = re.compile(r"^\s*/ask(?:\s+(.*?))?\s*$", re.IGNORECASE | re.DOTALL)
 
@@ -94,9 +94,12 @@ class AgentClient:
     async def close(self) -> None:
         await self._http.aclose()
 
-    async def ask(self, question: str, model: str, context: str | None = None) -> AskAnswer:
+    async def ask(self, question: str, model: str, context: ReplyContext | None = None) -> AskAnswer:
         """The agent's answer. context is the chat message the question replies to. Raises AgentError."""
-        body = {"question": question, "model": model} | ({} if context is None else {"context": context})
+        body: dict[str, object] = {"question": question, "model": model}
+        if context is not None:
+            fields = {"text": context.text, "raw": context.raw, "picture": context.picture}
+            body["quote"] = {name: value for name, value in fields.items() if value}
         try:
             resp = await self._http.post("/ask", json=body)
         except httpx.TimeoutException as e:
