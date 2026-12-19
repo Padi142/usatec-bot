@@ -65,7 +65,8 @@ def emoji_from_response(text: str) -> str | None:
     """
     # Unlike counting code points, this accepts flags, keycaps, skin tones and ZWJ sequences,
     # but rejects prose and multiple emoji.
-    return _FULLY_QUALIFIED.get(text.strip().replace(_VARIATION_SELECTOR, ""))
+    # Selectors go first, so a stray one can't leave whitespace inside the emoji.
+    return _FULLY_QUALIFIED.get(text.replace(_VARIATION_SELECTOR, "").strip())
 
 
 @dataclass(frozen=True)

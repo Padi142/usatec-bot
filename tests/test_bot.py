@@ -2084,6 +2084,8 @@ def png(width=40, height=20, color=(255, 0, 0, 255)) -> bytes:
     ("1\u20e3", "1\ufe0f\u20e3"),
     ("✌\ufe0f🏽", "✌🏽"),
     ("🏳\u200d🌈", "🏳\ufe0f\u200d🌈"),
+    ("\ufe0f⛽", "⛽"),
+    ("⛽ \ufe0f", "⛽"),
     ("a cat", None),
     ("a cat 😺", None),
     ("😺🐦", None),
@@ -2092,6 +2094,9 @@ def png(width=40, height=20, color=(255, 0, 0, 255)) -> bytes:
     ("**😺**", None),
     ("", None),
     ("\ufe0f", None),
+    # Skin tones and hair colors only count as part of an emoji.
+    ("🏽", None),
+    ("🦰", None),
 ])
 def test_emoji_from_response(response, expected):
     assert emoji_from_response(response) == expected
@@ -2315,12 +2320,14 @@ async def test_sticker_from_a_reply_to_an_image():
 
 async def test_sticker_uses_vision_emoji_when_none_is_given():
     bot = sticker_bot()
-    bot.llm.image_emoji = "😺"
+    # The model's pick is stored in its fully qualified form, like a typed one.
+    bot.llm.image_emoji = "⛽\ufe0f"
     bot.handle(envelope(group_data("/sticker", ts=1, attachments=[{"contentType": "image/png", "id": "a.jpg"}])))
     await finish_tasks(bot)
 
     [stickers] = bot.sticker_packs.uploads
-    assert [s.emoji for s in stickers] == ["😺"]
+    assert [s.emoji for s in stickers] == ["⛽"]
+    assert bot.store.stickers()[0].emoji == "⛽"
     [((content_type, image), model)] = bot.llm.image_emoji_requests
     assert content_type == "image/png" and image == stickers[0].image
     assert model == bot.cfg.vision_model
