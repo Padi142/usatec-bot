@@ -2076,12 +2076,22 @@ def png(width=40, height=20, color=(255, 0, 0, 255)) -> bytes:
     ("👍🏽", "👍🏽"),
     ("1️⃣", "1️⃣"),
     ("👨‍👩‍👧‍👦", "👨‍👩‍👧‍👦"),
+    # With or without the variation selector, the result is the fully qualified form.
+    ("⛽\ufe0f", "⛽"),
+    ("😺\ufe0f", "😺"),
+    ("❤", "❤\ufe0f"),
+    ("☺", "☺\ufe0f"),
+    ("1\u20e3", "1\ufe0f\u20e3"),
+    ("✌\ufe0f🏽", "✌🏽"),
+    ("🏳\u200d🌈", "🏳\ufe0f\u200d🌈"),
     ("a cat", None),
     ("a cat 😺", None),
     ("😺🐦", None),
     ("😺 🐦", None),
+    ("⛽\ufe0f⛽\ufe0f", None),
     ("**😺**", None),
     ("", None),
+    ("\ufe0f", None),
 ])
 def test_emoji_from_response(response, expected):
     assert emoji_from_response(response) == expected
@@ -2316,15 +2326,24 @@ async def test_sticker_uses_vision_emoji_when_none_is_given():
     assert model == bot.cfg.vision_model
 
 
-@pytest.mark.parametrize("emoji", ["🐦", "1️⃣"])
-async def test_explicit_sticker_emoji_wins_without_calling_vision(emoji):
+@pytest.mark.parametrize("typed, stored", [("🐦", "🐦"), ("1️⃣", "1️⃣"), ("⛽\ufe0f", "⛽"), ("❤", "❤\ufe0f")])
+async def test_explicit_sticker_emoji_wins_without_calling_vision(typed, stored):
     bot = sticker_bot()
     bot.llm.image_emoji = LLMError("must not be called")
-    bot.handle(envelope(group_data(f"/sticker {emoji}", ts=1, attachments=[{"contentType": "image/png", "id": "a.jpg"}])))
+    bot.handle(envelope(group_data(f"/sticker {typed}", ts=1, attachments=[{"contentType": "image/png", "id": "a.jpg"}])))
     await finish_tasks(bot)
 
-    assert [s.emoji for s in bot.sticker_packs.uploads[0]] == [emoji]
+    assert [s.emoji for s in bot.sticker_packs.uploads[0]] == [stored]
+    assert bot.store.stickers()[0].emoji == stored
     assert bot.llm.image_emoji_requests == []
+
+
+async def test_sticker_emoji_change_stores_the_fully_qualified_form():
+    bot = sticker_bot()
+    bot.store.add_sticker(b"one", "😺", PackRef("01", "k"))
+    assert (await send_command(bot, "/sticker emoji 1 ⛽\ufe0f", 1)).startswith("Sticker 1 is ⛽ now.")
+    assert [s.emoji for s in bot.sticker_packs.uploads[-1]] == ["⛽"]
+    assert bot.store.stickers()[0].emoji == "⛽"
 
 
 @pytest.mark.parametrize("response", ["a cat", "😺🐦", LLMError("model failed")])

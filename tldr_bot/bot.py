@@ -837,9 +837,11 @@ class TldrBot:
             return "Sorry, I couldn't upload the sticker pack right now."
 
     async def _add_sticker(self, msg: GroupMessage, emoji: str | None) -> str | None:
-        # The same check as the model's pick, so keycaps like 1️⃣ work here too.
-        if emoji is not None and emoji_from_response(emoji) is None:
-            return f"{emoji} isn't an emoji.\n\n{STICKER_USAGE}"
+        if emoji is not None:
+            # The same check and form as the model's pick, so keycaps like 1️⃣ work here too.
+            if (checked := emoji_from_response(emoji)) is None:
+                return f"{emoji} isn't an emoji.\n\n{STICKER_USAGE}"
+            emoji = checked
         if msg.image is None and msg.quote is None:
             return self._sticker_usage()
         assert self.sticker_packs is not None
@@ -947,8 +949,9 @@ class TldrBot:
 
     async def _set_sticker_emoji(self, msg: GroupMessage, emoji: str, position: int | None) -> str:
         assert self.sticker_packs is not None
-        if emoji_from_response(emoji) is None:
+        if (checked := emoji_from_response(emoji)) is None:
             return f"{emoji} isn't an emoji.\n\n{STICKER_USAGE}"
+        emoji = checked
         async with self._sticker_lock:
             stickers = self.store.stickers()
             targets = self._targets(msg, () if position is None else (position,), stickers)
