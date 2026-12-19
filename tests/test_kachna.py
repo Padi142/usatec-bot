@@ -1,4 +1,6 @@
 import asyncio
+import gzip
+import json
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -190,6 +192,36 @@ async def test_a_cached_status_is_refetched_once_the_club_opens_or_closes():
         await client.close()
 
 
+async def test_a_request_that_was_out_when_the_club_closed_is_asked_again():
+    clock = datetime(2026, 12, 19, 21, 59, 58, tzinfo=UTC)  # two seconds before the planned 23:00 close
+    open_bar = api_state("OpenBar", "2026-12-19T17:00:00Z", "2026-12-19T22:00:00Z")
+    started, release = asyncio.Event(), asyncio.Event()
+    asked = []
+
+    async def handler(request: httpx.Request):
+        asked.append(clock)
+        if len(asked) == 1:
+            started.set()
+            await release.wait()  # the API still says open, but answers after the close
+            return httpx.Response(200, json=open_bar)
+        return httpx.Response(200, json=api_state("Closed", "2026-12-19T22:00:00Z", None, following=OPEN_ALL))
+
+    client = KachnaClient(clock=lambda: clock)
+    client._http._transport = httpx.MockTransport(handler)
+    try:
+        before = asyncio.create_task(client.status())
+        await started.wait()
+        clock = datetime(2026, 12, 19, 22, 0, 1, tzinfo=UTC)
+        after = asyncio.create_task(client.status())
+        await asyncio.sleep(0)
+        release.set()
+        # Both answer after the close, so both get the answer from after it.
+        assert [s.current.kind for s in await asyncio.gather(before, after)] == ["Closed", "Closed"]
+        assert len(asked) == 2
+    finally:
+        await client.close()
+
+
 async def test_a_state_past_its_planned_end_when_fetched_stays_cached():
     clock = datetime(2026, 12, 19, 22, 5, tzinfo=UTC)  # still open, five minutes past the planned 23:00 close
     client, asked = kachna_client(
@@ -242,7 +274,10 @@ async def test_status_does_not_look_ahead_while_open():
         httpx.Response(404),
         httpx.Response(200, text="<html>maintenance</html>"),
         httpx.Response(200, json={"state": "Closed"}),
+        httpx.Response(200, content=b"[" * 100_000 + b"]" * 100_000),
+        httpx.Response(200, headers={"Content-Encoding": "gzip"}, stream=httpx.ByteStream(gzip.compress(json.dumps(OPEN_ALL).encode()))),
     ],
+    ids=["500", "404", "html", "malformed", "nested-too-deep", "compressed"],
 )
 async def test_status_turns_bad_answers_into_kachna_errors(answer):
     client, _ = kachna_client({"current": answer})

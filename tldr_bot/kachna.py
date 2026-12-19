@@ -136,8 +136,9 @@ class KachnaClient:
         self.url = url
         self._timeout = timeout
         self._clock = clock
-        # No redirects: httpx would read a redirect's whole body before following it.
-        self._http = httpx.AsyncClient(timeout=timeout)
+        # No redirects: httpx would read a redirect's whole body before following it. Uncompressed,
+        # so the size cap counts what's really in memory, not a small gzip that expands past it.
+        self._http = httpx.AsyncClient(timeout=timeout, headers={"Accept-Encoding": "identity"})
         self._cached: tuple[float, datetime, KachnaStatus] | None = None  # (monotonic expiry, fetched at, status)
         self._fetch: asyncio.Task[KachnaStatus] | None = None
 
@@ -146,12 +147,16 @@ class KachnaClient:
 
     async def status(self) -> KachnaStatus:
         """The current state and, while closed, the next opening. Raises KachnaError."""
-        if (cached := self._fresh()) is not None:
-            return cached
-        # A burst of /kachna shares one request, and one failure.
-        if self._fetch is None or self._fetch.done():
-            self._fetch = asyncio.create_task(self._download())
-        return await asyncio.shield(self._fetch)
+        # A second round when the club opened or closed while the request was out: the answer
+        # can then be from before the change. The second request starts after it, so it's current.
+        for _ in range(2):
+            if (cached := self._fresh()) is not None:
+                return cached
+            # A burst of /kachna shares one request, and one failure.
+            if self._fetch is None or self._fetch.done():
+                self._fetch = asyncio.create_task(self._download())
+            status = await asyncio.shield(self._fetch)
+        return status
 
     def _fresh(self) -> KachnaStatus | None:
         """The cached status, unless it's a minute old or the club has opened or closed since."""
@@ -197,16 +202,18 @@ class KachnaClient:
                     return None
                 if not response.is_success:
                     raise KachnaError(f"The Kachna API answered {response.status_code} for /{path}")
+                if response.headers.get("content-encoding", "identity").strip().lower() not in ("", "identity"):
+                    raise KachnaError(f"The Kachna API sent /{path} compressed, though it was asked not to")
                 body = bytearray()
                 async for chunk in response.aiter_bytes():
-                    body += chunk
-                    if len(body) > KACHNA_MAX_BYTES:
+                    if len(body) + len(chunk) > KACHNA_MAX_BYTES:
                         raise KachnaError(f"The Kachna API's answer for /{path} was over {KACHNA_MAX_BYTES} bytes")
+                    body += chunk
         except httpx.HTTPError as e:
             raise KachnaError(f"{type(e).__name__}: {e}") from e
         try:
             return json.loads(body)
-        except ValueError:
+        except (ValueError, RecursionError):  # RecursionError: JSON nested too deep
             raise KachnaError(f"The Kachna API sent invalid JSON for /{path}") from None
 
 
