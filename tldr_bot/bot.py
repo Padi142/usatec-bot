@@ -126,8 +126,9 @@ MAX_ANNOUNCEMENT_CHARS = 1500
 # The last Shabbat start or end announced, like "start 2026-12-18", so a restart never posts it again.
 SHABBAT_SETTING = "announced_shabbat"
 # The Shabbat announcer sleeps at most this long before it recomputes, so a clock jump or a
-# suspended host can't make it miss an event or post at the wrong time.
-SHABBAT_MAX_SLEEP = 3600.0
+# suspended host can't make it miss an event or post at the wrong time. Less than
+# shabbat.MAX_LATENESS, so a clock jumping forward mid-sleep still leaves time to post.
+SHABBAT_MAX_SLEEP = 600.0
 # How long it waits after an unexpected error, so a lasting one can't make it spin.
 SHABBAT_RETRY_DELAY = 60.0
 

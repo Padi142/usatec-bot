@@ -81,9 +81,22 @@ def events_from(now: datetime) -> Iterator[ShabbatEvent]:
         friday += timedelta(days=7)
 
 
+def _announced_through(last_announced: str | None) -> date | None:
+    """The day of the last announced event, from its key. None if there's none, or it's unreadable."""
+    try:
+        return date.fromisoformat(last_announced.split(" ", 1)[1]) if last_announced else None
+    except (IndexError, ValueError):
+        return None
+
+
 def next_event(now: datetime, last_announced: str | None) -> ShabbatEvent:
     """The next event to announce: due when its `at` isn't after `now`, otherwise the one to wait for.
 
-    Skips events more than MAX_LATENESS ago and the one whose key is `last_announced`.
+    Skips events more than MAX_LATENESS ago, and every event up to the day of `last_announced`'s,
+    so a clock set back can't repeat one. Starts and ends never fall on the same day.
     """
-    return next(e for e in events_from(now) if e.at > now - MAX_LATENESS and e.key != last_announced)
+    through = _announced_through(last_announced)
+    return next(
+        e for e in events_from(now)
+        if e.at >= now - MAX_LATENESS and (through is None or e.at.astimezone(PRAGUE_TZ).date() > through)
+    )

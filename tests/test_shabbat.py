@@ -6,7 +6,7 @@ import pytest
 
 from tests.test_bot import GROUP, make_bot
 from tldr_bot.bot import SHABBAT_MAX_SLEEP, SHABBAT_SETTING
-from tldr_bot.shabbat import PRAGUE_TZ, Shabbat, ShabbatEvent, next_event, prague_sunset
+from tldr_bot.shabbat import MAX_LATENESS, PRAGUE_TZ, Shabbat, ShabbatEvent, next_event, prague_sunset
 
 OTHER_GROUP = "other-group"
 WEEK = Shabbat.of(date(2026, 12, 18))
@@ -35,6 +35,14 @@ def test_prague_sunset_is_in_a_sane_range(day, earliest, latest):
     pytest.param(prague(2026, 12, 19, 12), "start 2026-12-18", ShabbatEvent(WEEK, "end"), id="during-shabbat"),
     pytest.param(WEEK.end + timedelta(hours=1), None, ShabbatEvent(NEXT_WEEK, "start"), id="after-nightfall"),
     pytest.param(prague(2026, 12, 21, 9), "end 2026-12-19", ShabbatEvent(NEXT_WEEK, "start"), id="monday"),
+    pytest.param(WEEK.start + MAX_LATENESS, None, ShabbatEvent(WEEK, "start"), id="exactly-the-lateness-limit"),
+    pytest.param(
+        WEEK.start + MAX_LATENESS + timedelta(seconds=1), None, ShabbatEvent(WEEK, "end"), id="past-the-lateness-limit",
+    ),
+    pytest.param(
+        WEEK.start + timedelta(minutes=1), "end 2026-12-19", ShabbatEvent(NEXT_WEEK, "start"), id="clock-set-back",
+    ),
+    pytest.param(WEEK.start, "garbage", ShabbatEvent(WEEK, "start"), id="unreadable-setting"),
 ])
 def test_next_event(now, last, expected):
     assert next_event(now, last) == expected
