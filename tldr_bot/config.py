@@ -93,6 +93,8 @@ class Config:
     announce_updates: bool = True
     # The commit this container was built from. Without it, announcements use master's newest commit.
     source_commit: str | None = None
+    # Announce in allowed_groups when Shabbat starts and ends in Prague.
+    announce_shabbat: bool = True
     # signal-cli's data directory, for the account credentials /sticker uploads packs with.
     # Without it, /sticker is disabled.
     signal_cli_dir: str | None = None
@@ -128,6 +130,7 @@ class Config:
             github_repo=os.environ.get("GITHUB_REPO") or cls.github_repo,
             announce_updates=_bool("ANNOUNCE_UPDATES", cls.announce_updates),
             source_commit=os.environ.get("SOURCE_COMMIT", "").strip() or None,
+            announce_shabbat=_bool("ANNOUNCE_SHABBAT", cls.announce_shabbat),
             signal_cli_dir=os.environ.get("SIGNAL_CLI_DIR") or None,
             embed_posts=_bool("EMBED_POSTS", cls.embed_posts),
             # Unset means the compose default, set but empty turns /ask off.

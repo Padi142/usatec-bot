@@ -14,6 +14,7 @@ dependencies = [
     "emoji>=2.14,<3",
     # embeds.public_only_transport swaps a private attribute of httpcore's pool; recheck it before raising this.
     "httpcore>=1,<1.1",
+    "astral>=3.2",
 ]
 
 [dependency-groups]
