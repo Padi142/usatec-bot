@@ -167,18 +167,19 @@ _LINK_PATTERNS: tuple[tuple[Platform, re.Pattern[str], Callable[[re.Match[str]],
         lambda m: f"/profile/{m[1]}/post/{m[2]}",
     ),
     # Every form of a YouTube link becomes its watch path, so the same video posted twice is one link.
+    # Only the host and path words ignore case: IDs are case-sensitive, and a case-insensitive
+    # [A-Za-z] would also match look-alikes such as the Kelvin sign.
     (
-        # The ID is in the query here, as the v parameter, anywhere among the others.
+        # The ID is in the query here, as the first v parameter, anywhere among the others.
         "youtube",
         re.compile(
-            r"(?:www\.|m\.|music\.)?youtube\.com/watch\?(?:[^#]*&)?v=" + _YOUTUBE_ID + r"(?=$|[&#])",
-            re.IGNORECASE,
+            r"(?i:(?:www\.|m\.|music\.)?youtube\.com/watch)\?(?:(?!v=)[^#&]*&)*v=" + _YOUTUBE_ID + r"(?=$|[&#])"
         ),
         lambda m: f"/watch?v={m[1]}",
     ),
     (
         "youtube",
-        re.compile(r"(?:(?:www\.|m\.)?youtube\.com/(?:shorts|live)|youtu\.be)/" + _YOUTUBE_ID + _END, re.IGNORECASE),
+        re.compile(r"(?i:(?:(?:www\.|m\.)?youtube\.com/(?:shorts|live)|youtu\.be))/" + _YOUTUBE_ID + r"(?=$|[?#])"),
         lambda m: f"/watch?v={m[1]}",
     ),
 )

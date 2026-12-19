@@ -108,6 +108,11 @@ RICKROLL = PostLink("youtube", "/watch?v=dQw4w9WgXcQ")
     ("(watch https://youtu.be/dQw4w9WgXcQ).", RICKROLL),
     ("https://www.youtube.com/watch?v=dQw4w9WgXcQ!", RICKROLL),
     ("https://www.youtube.com/watch?v=dQw4w9WgXcQ#t=1", RICKROLL),
+    ("https://WWW.YouTube.com/watch?v=dQw4w9WgXcQ", RICKROLL),
+    # YouTube plays the first v, and parameter names are case-sensitive.
+    ("https://www.youtube.com/watch?v=dQw4w9WgXcQ&v=aqz-KE_bpKQ", RICKROLL),
+    ("https://www.youtube.com/watch?V=aqz-KE_bpKQ&v=dQw4w9WgXcQ", RICKROLL),
+    ("https://www.youtube.com/watch?v=dQw4w9WgXcQ&V=aqz-KE_bpKQ", RICKROLL),
 ])
 def test_finds_post_links(text, expected):
     assert find_post_links(text) == [expected]
@@ -138,6 +143,10 @@ def test_finds_post_links(text, expected):
     "https://youtu.be/dQw4w9WgXcQx",
     "https://www.youtube.com/shorts/dQw4w9WgXcQ.evil",
     "https://youtube.com.evil.com/watch?v=dQw4w9WgXcQ",
+    "https://youtu.be/dQw4w9WgXc\u212a",  # a Kelvin sign, which case-insensitive [A-Za-z] matches
+    "https://www.youtube.com/watch?V=dQw4w9WgXcQ",
+    "https://www.youtube.com/shorts/dQw4w9WgXcQ/extra",
+    "https://youtu.be/dQw4w9WgXcQ/extra",
 ])
 def test_ignores_other_links(text):
     assert find_post_links(text) == []
@@ -146,6 +155,11 @@ def test_ignores_other_links(text):
 def test_links_are_deduplicated_and_capped():
     text = " ".join(f"https://x.com/a/status/{i} https://twitter.com/a/status/{i}" for i in range(MAX_LINKS + 2))
     assert find_post_links(text) == [PostLink("x", f"/a/status/{i}") for i in range(MAX_LINKS)]
+
+
+def test_youtube_link_forms_of_one_video_are_one_link():
+    text = "https://youtu.be/dQw4w9WgXcQ https://www.youtube.com/watch?v=dQw4w9WgXcQ https://youtube.com/shorts/dQw4w9WgXcQ"
+    assert find_post_links(text) == [RICKROLL]
 
 
 @pytest.mark.parametrize("url, allowed", [
