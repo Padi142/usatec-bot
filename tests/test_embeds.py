@@ -29,6 +29,7 @@ from tldr_bot.embeds import (
     parse_meta,
     vxreddit_post,
     vxtwitter_post,
+    youtube_post,
 )
 
 JPEG = b"\xff\xd8\xff" + b"0" * 100
@@ -63,6 +64,18 @@ FXTWITTER = {"tweet": {
     ]},
 }}
 
+# What YouTube's oEmbed API returns, trimmed of the iframe HTML.
+YOUTUBE_OEMBED = {
+    "title": "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster)",
+    "author_name": "Rick Astley", "author_url": "https://www.youtube.com/@RickAstleyYT",
+    "type": "video", "height": 113, "width": 200, "version": "1.0",
+    "provider_name": "YouTube", "provider_url": "https://www.youtube.com/",
+    "thumbnail_height": 360, "thumbnail_width": 480,
+    "thumbnail_url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+    "html": "<iframe></iframe>",
+}
+RICKROLL = PostLink("youtube", "/watch?v=dQw4w9WgXcQ")
+
 
 # --- links ---------------------------------------------------------------------
 
@@ -85,6 +98,16 @@ FXTWITTER = {"tweet": {
     ("https://x.com/jack/status/20, and", PostLink("x", "/jack/status/20")),
     ("https://redd.it/haucpf!", PostLink("reddit", "/comments/haucpf")),
     ("https://x.com/jack/status/20#m", PostLink("x", "/jack/status/20")),
+    ("https://www.youtube.com/watch?v=dQw4w9WgXcQ", RICKROLL),
+    ("https://youtube.com/watch?v=dQw4w9WgXcQ&t=42s", RICKROLL),
+    ("https://m.youtube.com/watch?t=42s&list=PLx_1&v=dQw4w9WgXcQ&index=2", RICKROLL),
+    ("https://music.youtube.com/watch?v=dQw4w9WgXcQ&si=abc", RICKROLL),
+    ("https://youtu.be/dQw4w9WgXcQ?si=abc&t=42", RICKROLL),
+    ("https://www.youtube.com/shorts/aqz-KE_bpKQ", PostLink("youtube", "/watch?v=aqz-KE_bpKQ")),
+    ("https://www.youtube.com/live/jfKfPfyJRdk?si=x", PostLink("youtube", "/watch?v=jfKfPfyJRdk")),
+    ("(watch https://youtu.be/dQw4w9WgXcQ).", RICKROLL),
+    ("https://www.youtube.com/watch?v=dQw4w9WgXcQ!", RICKROLL),
+    ("https://www.youtube.com/watch?v=dQw4w9WgXcQ#t=1", RICKROLL),
 ])
 def test_finds_post_links(text, expected):
     assert find_post_links(text) == [expected]
@@ -106,6 +129,15 @@ def test_finds_post_links(text, expected):
     "https://www.reddit.com/r/pics/comments/haucpf.x",
     "https://redd.it/haucpf.evil.com",
     "https://bsky.app/profile/a.b/post/3l6oveex3ii2l.x",
+    # YouTube pages that aren't one video, and IDs of the wrong length.
+    "https://www.youtube.com/@RickAstleyYT",
+    "https://www.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI",
+    "https://www.youtube.com/watch?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI",
+    "https://www.youtube.com/watch?tv=dQw4w9WgXcQ",
+    "https://www.youtube.com/watch?v=dQw4w9WgXc",
+    "https://youtu.be/dQw4w9WgXcQx",
+    "https://www.youtube.com/shorts/dQw4w9WgXcQ.evil",
+    "https://youtube.com.evil.com/watch?v=dQw4w9WgXcQ",
 ])
 def test_ignores_other_links(text):
     assert find_post_links(text) == []
@@ -199,6 +231,15 @@ def test_vxreddit_shapes():
         vxreddit_post(error, "https://vxreddit.com/x")
 
 
+def test_youtube_oembed_is_the_channel_title_and_thumbnail():
+    assert youtube_post(YOUTUBE_OEMBED) == Post(
+        "Rick Astley", "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster)",
+        (Media("image", "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"),),
+    )
+    with pytest.raises(embeds.EmbedError):
+        youtube_post({"error": "Not Found"})
+
+
 def test_format_post_keeps_the_text_as_posted():
     text = "\n \n  indented line\n\n\nlast line with spaces   \n\n"
     assert format_post(Post("a", text)) == "a\n  indented line\n\n\nlast line with spaces   "
@@ -251,6 +292,26 @@ async def test_falls_back_to_the_next_provider():
         assert embed is not None and embed.text == "@egg\nan egg"
         assert embed.attachments() == [("image/jpeg", JPEG)]
     assert requested == ["eeinstagram.com", "toinstagram.com", "toinstagram.com", "scontent.cdninstagram.com"]
+
+
+async def test_youtube_embed_attaches_the_thumbnail_not_the_video():
+    requested = []
+
+    def handler(request: httpx.Request):
+        requested.append(request.url.host)
+        if request.url.host == "www.youtube.com" and request.url.path == "/oembed":
+            assert dict(request.url.params) == {"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "format": "json"}
+            return httpx.Response(200, json=YOUTUBE_OEMBED)
+        if request.url.host == "i.ytimg.com":
+            return httpx.Response(200, content=JPEG, headers={"content-type": "image/jpeg"})
+        return httpx.Response(404)
+
+    [link] = find_post_links("https://youtu.be/dQw4w9WgXcQ?t=42")
+    async with client(handler).embed(link) as embed:
+        assert embed is not None
+        assert embed.text == "Rick Astley\nRick Astley - Never Gonna Give You Up (Official Video) (4K Remaster)"
+        assert embed.attachments() == [("image/jpeg", JPEG)]
+    assert requested == ["www.youtube.com", "i.ytimg.com"]
 
 
 async def test_nothing_when_every_provider_fails():
@@ -328,6 +389,25 @@ async def test_bot_replies_to_post_links_but_not_to_its_own_or_failed_ones():
     bot.handle(envelope(group_data("https://bsky.app/profile/a.b/post/3l6oveex3ii2l", ts=3)))
     await finish_tasks(bot)
     assert len(bot.signal.sent) == 1
+
+
+async def test_bot_replies_to_a_youtube_link_but_not_to_an_unknown_video():
+    def handler(request: httpx.Request):
+        if request.url.host == "i.ytimg.com":
+            return httpx.Response(200, content=JPEG, headers={"content-type": "image/jpeg"})
+        if "dQw4w9WgXcQ" in request.url.params.get("url", ""):
+            return httpx.Response(200, json=YOUTUBE_OEMBED)
+        # YouTube answers an unknown ID with an error status, a 400 or 404.
+        return httpx.Response(400, text="Bad Request")
+
+    bot = make_bot()
+    bot.embeds = client(handler)
+    bot.handle(envelope(group_data("https://www.youtube.com/shorts/AAAAAAAAAAA", ts=1)))
+    bot.handle(envelope(group_data("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s", ts=2)))
+    await finish_tasks(bot)
+    [(_, text, kwargs)] = bot.signal.sent
+    assert text.startswith("Rick Astley\n") and kwargs["quote_timestamp"] == 2
+    assert kwargs["attachments"] == [("image/jpeg", JPEG)]
 
 
 async def test_bot_without_embeds_ignores_links():

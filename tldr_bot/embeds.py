@@ -1,8 +1,10 @@
-"""Inline previews of social posts (X, Instagram, TikTok, Reddit, Bluesky), via fix-embed proxies.
+"""Inline previews of social posts (X, Instagram, TikTok, Reddit, Bluesky) and YouTube videos.
 
 The platforms themselves block bots, so each platform has an ordered list of providers: public
-"fix embed" services (fxtwitter, InstaFix, fxTikTok, vxReddit, ...) and Bluesky's public API.
-The first one that returns a usable post wins, so a dead service just falls through to the next.
+"fix embed" services (fxtwitter, InstaFix, fxTikTok, vxReddit, ...), Bluesky's public API and
+YouTube's oEmbed API. The first one that returns a usable post wins, so a dead service just
+falls through to the next. A YouTube video comes as its channel, title and thumbnail, never the
+video itself: YouTube blocks downloads from data-center IPs, and most videos are far over the cap.
 
 Only known hosts are ever fetched: a link has to match a platform's URL pattern, the provider
 URLs are fixed, and the media URLs they return, and every redirect on the way, have to be https
@@ -26,14 +28,14 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit
 
 import httpcore
 import httpx
 
 log = logging.getLogger(__name__)
 
-Platform = Literal["x", "instagram", "tiktok", "reddit", "bluesky"]
+Platform = Literal["x", "instagram", "tiktok", "reddit", "bluesky", "youtube"]
 MediaKind = Literal["image", "video"]
 
 # Links embedded per message, so a pasted list of links can't turn into a flood.
@@ -109,6 +111,8 @@ _URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 _END = r"(?=$|[/?#])"
 # Punctuation around a link in a sentence, like "(see https://x.com/a/status/1)."
 _TRAILING = ".,;:!?)]}…"
+# YouTube video IDs are always 11 of these.
+_YOUTUBE_ID = r"([A-Za-z0-9_-]{11})"
 
 # Each pattern matches host + path (without the scheme) and builds the path its providers take.
 _LINK_PATTERNS: tuple[tuple[Platform, re.Pattern[str], Callable[[re.Match[str]], str]], ...] = (
@@ -161,6 +165,21 @@ _LINK_PATTERNS: tuple[tuple[Platform, re.Pattern[str], Callable[[re.Match[str]],
         "bluesky",
         re.compile(r"bsky\.app/profile/([\w.:-]{3,253})/post/(\w{5,20})" + _END, re.IGNORECASE),
         lambda m: f"/profile/{m[1]}/post/{m[2]}",
+    ),
+    # Every form of a YouTube link becomes its watch path, so the same video posted twice is one link.
+    (
+        # The ID is in the query here, as the v parameter, anywhere among the others.
+        "youtube",
+        re.compile(
+            r"(?:www\.|m\.|music\.)?youtube\.com/watch\?(?:[^#]*&)?v=" + _YOUTUBE_ID + r"(?=$|[&#])",
+            re.IGNORECASE,
+        ),
+        lambda m: f"/watch?v={m[1]}",
+    ),
+    (
+        "youtube",
+        re.compile(r"(?:(?:www\.|m\.)?youtube\.com/(?:shorts|live)|youtu\.be)/" + _YOUTUBE_ID + _END, re.IGNORECASE),
+        lambda m: f"/watch?v={m[1]}",
     ),
 )
 
@@ -439,6 +458,17 @@ def bluesky_post(data: object) -> Post:
     return Post(_author(author.get("displayName"), author.get("handle")), text, tuple(media))
 
 
+def youtube_post(data: object) -> Post:
+    """A video from YouTube's oEmbed API: the channel as the author, the title as the text, and
+    the thumbnail as its only picture. oEmbed never links the video itself.
+    """
+    if not isinstance(data, dict) or not isinstance(data.get("title"), str):
+        raise EmbedError("YouTube returned no video")
+    thumbnail = data.get("thumbnail_url")
+    media = (Media("image", thumbnail),) if isinstance(thumbnail, str) else ()
+    return Post(data.get("author_name") or None, data["title"] or None, media)
+
+
 def _author(name: object, handle: object) -> str | None:
     name = name if isinstance(name, str) and name.strip() else None
     handle = handle if isinstance(handle, str) and handle.strip() else None
@@ -504,6 +534,10 @@ def _bluesky_path(link: PostLink) -> str:
     return f"/xrpc/app.bsky.feed.getPostThread?uri=at://{handle}/app.bsky.feed.post/{rkey}&depth=0&parentHeight=0"
 
 
+def _youtube_path(link: PostLink) -> str:
+    return "/oembed?" + urlencode({"url": f"https://www.youtube.com{link.path}", "format": "json"})
+
+
 @dataclass(frozen=True)
 class PlatformConfig:
     providers: tuple[Provider, ...]
@@ -548,6 +582,11 @@ PLATFORMS: dict[Platform, PlatformConfig] = {
         ),
         # FxBluesky's videos go through fxtwitter's redirector to its own cache.
         frozenset({"cdn.bsky.app", "video.bsky.app", "video.cdn.bsky.app", "api.fxtwitter.com", "pds-cache.fxbsky.app"}),
+    ),
+    "youtube": PlatformConfig(
+        # Unknown and private videos are an HTTP error, so they get no embed.
+        (JsonProvider("YouTube", "https://www.youtube.com", youtube_post, _youtube_path),),
+        frozenset({"i.ytimg.com"}),
     ),
 }
 
