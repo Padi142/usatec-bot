@@ -2,6 +2,7 @@ import asyncio
 import base64
 import io
 import json
+import logging
 import random
 import sqlite3
 import os
@@ -55,6 +56,7 @@ from tldr_bot.features import (
     parse_feature_command,
 )
 from tldr_bot.health import heartbeat, is_healthy
+from tldr_bot.kachna import KachnaClient, KachnaError, KachnaState, KachnaStatus
 from tldr_bot.llm import STATUS_URL, Choice, LLMClient, LLMError, ModelInfo
 from tldr_bot.reactions import (
     DEFAULT_RULES,
@@ -776,6 +778,16 @@ class FakeCourses:
         return self.courses.get(abbreviation.casefold())
 
 
+class FakeKachna:
+    def __init__(self):
+        self.result: KachnaStatus | KachnaError = KachnaError("not set")
+
+    async def status(self):
+        if isinstance(self.result, KachnaError):
+            raise self.result
+        return self.result
+
+
 class FakeLLM:
     def __init__(self):
         self.transcripts = []
@@ -843,6 +855,7 @@ def make_bot(**overrides):
         sleep_random=lambda: 1.0,
         courses=FakeCourses(),
         muni_courses=FakeCourses(),
+        kachna=FakeKachna(),
     )
 
 
@@ -920,6 +933,52 @@ async def test_course_command_bounds_unknown_echoes_and_duplicate_listings():
     assert await send_command(bot, "/předmět IZP", 2) == (
         "IZP:\n" + "\n".join(f"• Course {n} (FIT VUT)" for n in range(10)) + "\n• …"
     )
+
+
+async def test_kachna_command_replies_in_prague_time(monkeypatch):
+    monkeypatch.setattr("tldr_bot.bot._now", lambda: datetime(2026, 12, 19, 21, 40, tzinfo=LOCAL_TZ))
+    bot = make_bot()
+    bot.kachna.result = KachnaStatus(
+        KachnaState("OpenBar", datetime(2026, 12, 19, 17, tzinfo=timezone.utc), datetime(2026, 12, 19, 22, tzinfo=timezone.utc)),
+        None,
+    )
+    expected = "Kachna is open (bar), 18:00–23:00, closes in 1 h 20 min."
+    assert await send_command(bot, "/kachna", 1) == expected
+    assert await send_command(bot, "/Kachna", 2) == expected
+
+
+async def test_kachna_command_failure_is_friendly_and_logged(caplog):
+    bot = make_bot()
+    bot.kachna.result = KachnaError("The Kachna API timed out")
+    assert await send_command(bot, "/kachna", 1) == "Sorry, I couldn't check Kachna right now."
+    assert "Kachna status failed: The Kachna API timed out" in caplog.text
+
+
+STAFF = {"name": "Jana Nováková", "nickname": "jaja", "email": "jana@example.com"}
+STAFF_NOTE = "Klíče má Jana"
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        {"madeByUser": STAFF, "note": STAFF_NOTE, "state": "Closed"},
+        {"madeByUser": STAFF, "note": STAFF_NOTE, "state": STAFF},
+        {"madeByUser": STAFF, "note": STAFF_NOTE, "state": "Closed", "start": STAFF["email"]},
+        {"state": "OpenBar", "start": "2026-12-19T17:00:00Z", "plannedEnd": STAFF_NOTE, "madeByUser": STAFF},
+    ],
+)
+async def test_kachna_errors_never_log_or_reply_with_staff_details(caplog, state):
+    caplog.set_level(logging.DEBUG)
+    bot = make_bot()
+    bot.kachna = KachnaClient()
+    bot.kachna._http._transport = httpx.MockTransport(lambda request: httpx.Response(200, json=state))
+    try:
+        assert await send_command(bot, "/kachna", 1) == "Sorry, I couldn't check Kachna right now."
+    finally:
+        await bot.kachna.close()
+    assert "Kachna status failed" in caplog.text
+    for private in (*STAFF.values(), STAFF_NOTE, "Jana"):
+        assert private not in caplog.text
 
 
 async def test_model_command_changes_default_and_tldr_can_override():

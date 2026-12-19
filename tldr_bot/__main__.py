@@ -10,6 +10,7 @@ from .courses import CourseClient, MuniCourseClient
 from .embeds import EmbedClient
 from .features import GitHubClient
 from .health import heartbeat
+from .kachna import KachnaClient
 from .llm import LLMClient
 from .signal_api import SignalClient
 from .sticker_pack import StickerPackUploader
@@ -30,12 +31,13 @@ async def main() -> None:
     embeds = EmbedClient() if cfg.embed_posts else None
     courses = CourseClient()
     muni_courses = MuniCourseClient()
+    kachna = KachnaClient()
     agent = AgentClient(cfg.agent_url) if cfg.agent_url else None
     health = asyncio.create_task(heartbeat(signal))
     try:
         await TldrBot(
             cfg, store, signal, llm, cats, cat_gen, stickers, github, packs, embeds=embeds, courses=courses,
-            muni_courses=muni_courses, agent=agent,
+            muni_courses=muni_courses, agent=agent, kachna=kachna,
         ).run()
     finally:
         health.cancel()
@@ -48,6 +50,7 @@ async def main() -> None:
         await github.close()
         await courses.close()
         await muni_courses.close()
+        await kachna.close()
         if packs:
             await packs.close()
         if embeds:
