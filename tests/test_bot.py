@@ -2,6 +2,7 @@ import asyncio
 import base64
 import io
 import json
+import logging
 import random
 import sqlite3
 import os
@@ -55,7 +56,7 @@ from tldr_bot.features import (
     parse_feature_command,
 )
 from tldr_bot.health import heartbeat, is_healthy
-from tldr_bot.kachna import KachnaError, KachnaState, KachnaStatus
+from tldr_bot.kachna import KachnaClient, KachnaError, KachnaState, KachnaStatus
 from tldr_bot.llm import STATUS_URL, Choice, LLMClient, LLMError, ModelInfo
 from tldr_bot.reactions import (
     DEFAULT_RULES,
@@ -951,6 +952,33 @@ async def test_kachna_command_failure_is_friendly_and_logged(caplog):
     bot.kachna.result = KachnaError("The Kachna API timed out")
     assert await send_command(bot, "/kachna", 1) == "Sorry, I couldn't check Kachna right now."
     assert "Kachna status failed: The Kachna API timed out" in caplog.text
+
+
+STAFF = {"name": "Jana Nováková", "nickname": "jaja", "email": "jana@example.com"}
+STAFF_NOTE = "Klíče má Jana"
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        {"madeByUser": STAFF, "note": STAFF_NOTE, "state": "Closed"},
+        {"madeByUser": STAFF, "note": STAFF_NOTE, "state": STAFF},
+        {"madeByUser": STAFF, "note": STAFF_NOTE, "state": "Closed", "start": STAFF["email"]},
+        {"state": "OpenBar", "start": "2026-12-19T17:00:00Z", "plannedEnd": STAFF_NOTE, "madeByUser": STAFF},
+    ],
+)
+async def test_kachna_errors_never_log_or_reply_with_staff_details(caplog, state):
+    caplog.set_level(logging.DEBUG)
+    bot = make_bot()
+    bot.kachna = KachnaClient()
+    bot.kachna._http._transport = httpx.MockTransport(lambda request: httpx.Response(200, json=state))
+    try:
+        assert await send_command(bot, "/kachna", 1) == "Sorry, I couldn't check Kachna right now."
+    finally:
+        await bot.kachna.close()
+    assert "Kachna status failed" in caplog.text
+    for private in (*STAFF.values(), STAFF_NOTE, "Jana"):
+        assert private not in caplog.text
 
 
 async def test_model_command_changes_default_and_tldr_can_override():

@@ -1,16 +1,26 @@
 """Tell whether Kachna, the student club at FIT VUT, is open right now, for /kachna."""
 
 import asyncio
+import json
+import logging
 import math
+import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 import httpx
 
+log = logging.getLogger(__name__)
+
 KACHNA_API_URL = "https://su.fit.vut.cz/kachna/api/states"
 KACHNA_TIMEOUT_SECONDS = 10.0
 KACHNA_CACHE_SECONDS = 60.0
+KACHNA_MAX_BYTES = 256 * 1024  # a state is well under 1 KiB
+
+# A date with a time, like 2026-12-20T07:00:00Z. fromisoformat alone would take a bare date too.
+TIMESTAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}")
 
 # Every state in Kachna Online's StateType enum (KachnaOnline.Dto/ClubStates/StateType.cs).
 STATE_LABELS = {
@@ -62,43 +72,73 @@ class KachnaError(Exception):
     pass
 
 
-def _timestamp(value: object) -> datetime:
-    if not isinstance(value, str):
-        raise KachnaError(f"A Kachna timestamp wasn't a string: {value!r:.50}")
+# Errors from here on name the problem and the field, never a value: states also hold staff
+# names, emails and notes, and the bot logs these errors.
+
+
+def _timestamp(value: object, field: str) -> datetime:
+    if not isinstance(value, str) or not TIMESTAMP_RE.match(value):
+        raise KachnaError(f"A Kachna state's {field} isn't a date and time")
     try:
         parsed = datetime.fromisoformat(value)
-    except ValueError as e:
-        raise KachnaError(f"A Kachna timestamp wasn't ISO 8601: {value!r:.50}") from e
+    except ValueError:
+        raise KachnaError(f"A Kachna state's {field} isn't a valid date and time") from None
+    # Times in the first or last year datetime allows overflow when shown in Prague time.
+    if not datetime.min.year < parsed.year < datetime.max.year:
+        raise KachnaError(f"A Kachna state's {field} is out of range")
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)  # the API speaks UTC
 
 
 def parse_state(data: object) -> KachnaState:
     """Read a state object from the API. Raises KachnaError when it's malformed."""
-    match data:
-        case {"state": str() as kind, "start": start, **rest} if kind:
-            end = rest.get("plannedEnd")
-            return KachnaState(kind, _timestamp(start), None if end is None else _timestamp(end))
-        case _:
-            raise KachnaError(f"Not a Kachna state: {data!r:.100}")
+    if not isinstance(data, dict):
+        raise KachnaError("A Kachna state wasn't a JSON object")
+    kind = data.get("state")
+    if not isinstance(kind, str) or not kind:
+        raise KachnaError("A Kachna state had no state name")
+    end = data.get("plannedEnd")
+    return KachnaState(kind, _timestamp(data.get("start"), "start"), None if end is None else _timestamp(end, "plannedEnd"))
 
 
 def _following_state(data: object) -> KachnaState | None:
-    """The state planned right after the current one, when /current includes it."""
-    match data:
-        case {"followingState": dict() as following}:
-            return parse_state(following)
-        case _:
-            return None
+    """The state planned after the current one, when /current includes a readable one."""
+    following = data.get("followingState") if isinstance(data, dict) else None
+    if following is None:
+        return None
+    try:
+        return parse_state(following)
+    except KachnaError as e:
+        log.warning("Ignoring Kachna's followingState, asking /next instead: %s", e)
+        return None
+
+
+def _is_upcoming(state: KachnaState, now: datetime) -> bool:
+    """Whether a state is an opening that hasn't ended yet."""
+    return state.is_open and (state.planned_end is None or state.planned_end > now)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 class KachnaClient:
-    """Ask the Kachna Online API for the club's state, caching the answer for a minute."""
+    """Ask the Kachna Online API for the club's state, caching the answer for a minute.
 
-    def __init__(self, url: str = KACHNA_API_URL, timeout: float = KACHNA_TIMEOUT_SECONDS):
+    `clock` is the current time, which decides when a cached answer has gone out of date.
+    """
+
+    def __init__(
+        self,
+        url: str = KACHNA_API_URL,
+        timeout: float = KACHNA_TIMEOUT_SECONDS,
+        clock: Callable[[], datetime] = _utc_now,
+    ):
         self.url = url
         self._timeout = timeout
-        self._http = httpx.AsyncClient(timeout=timeout, follow_redirects=True)
-        self._cached: tuple[float, KachnaStatus] | None = None  # (monotonic expiry, status)
+        self._clock = clock
+        # No redirects: httpx would read a redirect's whole body before following it.
+        self._http = httpx.AsyncClient(timeout=timeout)
+        self._cached: tuple[float, datetime, KachnaStatus] | None = None  # (monotonic expiry, fetched at, status)
         self._fetch: asyncio.Task[KachnaStatus] | None = None
 
     async def close(self) -> None:
@@ -106,49 +146,68 @@ class KachnaClient:
 
     async def status(self) -> KachnaStatus:
         """The current state and, while closed, the next opening. Raises KachnaError."""
-        if self._cached is not None and time.monotonic() < self._cached[0]:
-            return self._cached[1]
+        if (cached := self._fresh()) is not None:
+            return cached
         # A burst of /kachna shares one request, and one failure.
         if self._fetch is None or self._fetch.done():
             self._fetch = asyncio.create_task(self._download())
         return await asyncio.shield(self._fetch)
 
+    def _fresh(self) -> KachnaStatus | None:
+        """The cached status, unless it's a minute old or the club has opened or closed since."""
+        if self._cached is None:
+            return None
+        expires, fetched_at, status = self._cached
+        upcoming = status.next_opening
+        changes = (status.current.planned_end, upcoming.start if upcoming else None)
+        now = self._clock()
+        # Only changes since the fetch count, so a state running past its planned end stays cached.
+        if time.monotonic() >= expires or any(t is not None and fetched_at < t <= now for t in changes):
+            return None
+        return status
+
     async def _download(self) -> KachnaStatus:
+        fetched_at = self._clock()
         try:
             # One deadline for both requests, so a reply never waits much longer than this.
             async with asyncio.timeout(self._timeout):
-                status = await self._status()
+                status = await self._status(fetched_at)
         except TimeoutError as e:
             raise KachnaError("The Kachna API timed out") from e
-        self._cached = (time.monotonic() + KACHNA_CACHE_SECONDS, status)
+        self._cached = (time.monotonic() + KACHNA_CACHE_SECONDS, fetched_at, status)
         return status
 
-    async def _status(self) -> KachnaStatus:
+    async def _status(self, now: datetime) -> KachnaStatus:
         data = await self._get("current")
         current = parse_state(data)
         if current.is_open:
             return KachnaStatus(current, None)
         upcoming = _following_state(data)
-        if upcoming is None or not upcoming.is_open:
+        if upcoming is None or not _is_upcoming(upcoming, now):
             # /next answers 404 when nothing is planned, and skips private events for anonymous callers.
             planned = await self._get("next")
             upcoming = None if planned is None else parse_state(planned)
-        return KachnaStatus(current, upcoming if upcoming is not None and upcoming.is_open else None)
+        return KachnaStatus(current, upcoming if upcoming is not None and _is_upcoming(upcoming, now) else None)
 
     async def _get(self, path: str) -> object:
-        """The JSON at an API path, or None when it answers 404."""
+        """The JSON at an API path, or None when it answers 404. Reads at most KACHNA_MAX_BYTES."""
         try:
-            response = await self._http.get(f"{self.url}/{path}")
+            async with self._http.stream("GET", f"{self.url}/{path}") as response:
+                if response.status_code == 404:
+                    return None
+                if not response.is_success:
+                    raise KachnaError(f"The Kachna API answered {response.status_code} for /{path}")
+                body = bytearray()
+                async for chunk in response.aiter_bytes():
+                    body += chunk
+                    if len(body) > KACHNA_MAX_BYTES:
+                        raise KachnaError(f"The Kachna API's answer for /{path} was over {KACHNA_MAX_BYTES} bytes")
         except httpx.HTTPError as e:
             raise KachnaError(f"{type(e).__name__}: {e}") from e
-        if response.status_code == 404:
-            return None
-        if response.is_error:
-            raise KachnaError(f"The Kachna API answered {response.status_code} for /{path}")
         try:
-            return response.json()
-        except ValueError as e:
-            raise KachnaError(f"The Kachna API sent invalid JSON for /{path}") from e
+            return json.loads(body)
+        except ValueError:
+            raise KachnaError(f"The Kachna API sent invalid JSON for /{path}") from None
 
 
 def _clock(moment: datetime, now: datetime) -> str:
@@ -172,7 +231,8 @@ def format_kachna(status: KachnaStatus, now: datetime) -> str:
     if current.is_open:
         if current.planned_end is None:
             return f"Kachna is {current.label} since {_clock(current.start, now)}."
-        left = current.planned_end - now
+        # In UTC: Python subtracts two times in the same zone as wall clock times, ignoring DST changes.
+        left = current.planned_end.astimezone(UTC) - now.astimezone(UTC)
         closes = f", closes in {_duration(left)}" if left > timedelta(0) else ""
         return f"Kachna is {current.label}, {_hours(current, now)}{closes}."
 

@@ -1,11 +1,12 @@
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
 
 from tldr_bot.bot import LOCAL_TZ
 from tldr_bot.kachna import (
+    KACHNA_MAX_BYTES,
     KachnaClient,
     KachnaCommand,
     KachnaError,
@@ -72,6 +73,8 @@ def test_parse_state_reads_utc_timestamps_with_fractions_and_optional_end():
         {"state": "OpenBar"},
         {"state": "OpenBar", "start": "tonight"},
         {"state": "OpenBar", "start": "2026-12-19T17:00:00Z", "plannedEnd": 5},
+        {"state": "OpenBar", "start": "2026-12-19"},  # a date without a time
+        {"state": "OpenBar", "start": "2026-12-19T17:00:00Z", "plannedEnd": "9999-12-31T23:59:59Z"},  # overflows in Prague
     ],
 )
 def test_parse_state_rejects_malformed_states(data):
@@ -116,7 +119,14 @@ def test_format_kachna(status, expected):
     assert format_kachna(status, NOW) == expected
 
 
-def kachna_client(responses: dict[str, httpx.Response | dict]):
+def test_format_kachna_counts_down_across_the_autumn_clock_change():
+    first_0245 = datetime(2026, 10, 25, 2, 45, tzinfo=LOCAL_TZ)  # CEST, before the clocks go back
+    second_0215 = datetime(2026, 10, 25, 2, 15, fold=1, tzinfo=LOCAL_TZ)  # CET, after
+    state = KachnaState("OpenBar", datetime(2026, 10, 24, 18, tzinfo=UTC), second_0215)
+    assert format_kachna(KachnaStatus(state, None), first_0245) == "Kachna is open (bar), 20:00–02:15, closes in 30 min."
+
+
+def kachna_client(responses: dict[str, httpx.Response | dict], clock=lambda: NOW):
     """A client whose API answers each path from `responses`, and the paths it asked for."""
     asked = []
 
@@ -126,7 +136,7 @@ def kachna_client(responses: dict[str, httpx.Response | dict]):
         answer = responses[path]
         return answer if isinstance(answer, httpx.Response) else httpx.Response(200, json=answer)
 
-    client = KachnaClient()
+    client = KachnaClient(clock=clock)
     client._http._transport = httpx.MockTransport(handler)
     return client, asked
 
@@ -157,9 +167,39 @@ async def test_status_uses_the_following_opening_and_a_burst_makes_one_request()
         assert await client.status() == first
         assert asked == ["current"]
 
-        client._cached = (0.0, first)  # expired
+        client._cached = (0.0, *client._cached[1:])  # a minute later
         await client.status()
         assert asked == ["current", "current"]
+    finally:
+        await client.close()
+
+
+async def test_a_cached_status_is_refetched_once_the_club_opens_or_closes():
+    clock = datetime(2026, 12, 20, 6, 59, 50, tzinfo=UTC)  # ten seconds before the 08:00 opening
+    responses = {"current": CLOSED}
+    client, asked = kachna_client(responses, clock=lambda: clock)
+    try:
+        assert (await client.status()).current.kind == "Closed"
+        responses["current"] = OPEN_ALL
+        clock = datetime(2026, 12, 20, 6, 59, 59, tzinfo=UTC)
+        assert (await client.status()).current.kind == "Closed"
+        clock = datetime(2026, 12, 20, 7, 0, 15, tzinfo=UTC)
+        assert (await client.status()).current.kind == "OpenAll"
+        assert asked == ["current", "current"]
+    finally:
+        await client.close()
+
+
+async def test_a_state_past_its_planned_end_when_fetched_stays_cached():
+    clock = datetime(2026, 12, 19, 22, 5, tzinfo=UTC)  # still open, five minutes past the planned 23:00 close
+    client, asked = kachna_client(
+        {"current": api_state("OpenBar", "2026-12-19T17:00:00Z", "2026-12-19T22:00:00Z")}, clock=lambda: clock
+    )
+    try:
+        await client.status()
+        clock += timedelta(seconds=30)
+        await client.status()
+        assert asked == ["current"]
     finally:
         await client.close()
 
@@ -171,6 +211,9 @@ async def test_status_uses_the_following_opening_and_a_burst_makes_one_request()
         (api_state("Private", "2026-12-19T17:00:00Z", "2026-12-19T23:00:00Z"), OPEN_ALL, parse_state(OPEN_ALL)),
         (None, httpx.Response(404, json={"title": "No such state"}), None),
         (None, api_state("Private", "2026-12-20T17:00:00Z", None), None),
+        ({"state": "OpenBar"}, OPEN_ALL, parse_state(OPEN_ALL)),  # unreadable
+        (api_state("OpenBar", "2026-12-19T17:00:00Z", "2026-12-19T20:00:00Z"), OPEN_ALL, parse_state(OPEN_ALL)),  # over
+        (None, api_state("OpenBar", "2026-12-19T17:00:00Z", "2026-12-19T20:00:00Z"), None),  # /next is over too
     ],
 )
 async def test_status_asks_for_the_next_opening_when_the_following_state_is_not_one(following, next_answer, expected_next):
@@ -208,6 +251,25 @@ async def test_status_turns_bad_answers_into_kachna_errors(answer):
             await client.status()
     finally:
         await client.close()
+
+
+@pytest.mark.parametrize("status_code", [200, 500])
+async def test_status_stops_reading_an_oversized_answer(status_code):
+    chunks_sent = 0
+
+    async def endless_body():
+        nonlocal chunks_sent
+        while True:
+            chunks_sent += 1
+            yield b" " * 65536
+
+    client, _ = kachna_client({"current": httpx.Response(status_code, content=endless_body())})
+    try:
+        with pytest.raises(KachnaError):
+            await client.status()
+    finally:
+        await client.close()
+    assert chunks_sent <= KACHNA_MAX_BYTES // 65536 + 1
 
 
 async def test_status_times_out_and_retries_on_the_next_call():
