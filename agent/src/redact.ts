@@ -6,6 +6,9 @@ const NAMED_KEYS = /\b((?:token|api[ _-]?key|key|secret|password|heslo|bearer)\b
 /** A text for the saved conversation, without anything that looks like a key someone sent. The rest stays as it is. */
 export const hideKeys = (text: string) => text.replace(NAMED_KEYS, "$1[key]").replace(KEYS, "[key]");
 
+/** Replace known keys in a text. Pass the longest first. */
+export const hideAll = (text: string, secrets: string[]) => secrets.reduce((rest, secret) => rest.replaceAll(secret, "[key]"), text);
+
 export const MAX_LOGGED_CHARS = 100;
 
 /**

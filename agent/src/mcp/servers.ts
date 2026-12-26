@@ -4,6 +4,7 @@ import { z } from "zod";
 import { isConsequential } from "../browser/routine.js";
 import { publicFetch } from "../net.js";
 import { createQueue } from "../queue.js";
+import { hideAll } from "../redact.js";
 import { DECLINED, type Run } from "../run.js";
 import type { Store } from "../store.js";
 import { truncate } from "../text.js";
@@ -57,8 +58,6 @@ function credentials({ link, headers = {}, signIn, repo }: Omit<Server, "tools">
     signIn?.tokens?.access_token ?? "", signIn?.tokens?.refresh_token ?? "", signIn?.client?.client_secret ?? "",
   ].filter((key) => key.length >= MIN_KEY_CHARS).sort((a, b) => b.length - a.length);
 }
-
-export const hideAll = (text: string, secrets: string[]) => secrets.reduce((rest, secret) => rest.replaceAll(secret, "[key]"), text);
 
 /** Error text that's safe to show. Anything unexpected could quote a link with a key, so only its kind is kept. */
 const explain = (error: unknown) =>

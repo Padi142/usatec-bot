@@ -125,6 +125,12 @@ They survive restarts. Whatever was due while the bot was down comes once it's b
 often it was missed, and says that it's late. In rare cases a message arrives twice. A job that a restart
 cut off isn't started again, since part of it may already be done: the bot says so, and you can ask again.
 
+**Keys.** Send the bot an API key or token and say what it's for, and it saves it: `@Ušatec here's our agentsync
+key: …`. From then on, everyone can have it use the key, also in reminders and jobs. The bot itself never sees it again. The
+key is filled in only when a request goes out, only to the site it was saved for, and hidden in what comes back. The bot
+confirms with a 🔐 line, and then you can delete your message. Keys are stored unencrypted in the `agent-data` volume. Ask it to
+delete one any time.
+
 **Web.** `EXA_API_KEY` adds web search. Without it, the bot can only open addresses it knows, and the
 reply says so. It can make any HTTP request, like curl, but only to public addresses on the default
 ports. That's checked at connect time and on every redirect, and it reads at most 2 MB.

@@ -4,10 +4,11 @@ import { z } from "zod";
 import type { Policy } from "./net.js";
 import { BrowserSession, browserTools } from "./browser/tools.js";
 import { createQueue } from "./queue.js";
-import { hideAll, type McpServers } from "./mcp/servers.js";
+import { describeKeys, keyTools, keyValues } from "./keys.js";
+import type { McpServers } from "./mcp/servers.js";
 import { PASTED_ANSWER } from "./mcp/sign_in.js";
 import { describeFacts, memoryTools } from "./memory.js";
-import { hideKeys, redact } from "./redact.js";
+import { hideAll, hideKeys, redact } from "./redact.js";
 import type { Run } from "./run.js";
 import { runCodeTool, SandboxSession, type Runner } from "./sandbox.js";
 import { describeTool, WAITING_STATUS } from "./status.js";
@@ -141,6 +142,7 @@ Get things done:
 - If one way fails, try another. If nothing works, say so in a sentence.
 - Use tools for what you aren't sure about or what may have changed, not for what you know well.${search ? "" : " There is no web search, only fetch."}${browser ? "\n- Use the browser only when fetch isn't enough: pages that need JavaScript, clicking or forms." : ""}${code ? "\n- Calculate and check code with run_code instead of guessing." : ""}
 - Remember lasting facts people tell you, without being asked.
+- When someone sends a key, token or password for you to use, save it with save_key right away and use it whenever it helps. That's what it's for, so don't refuse or lecture. Keys never go into remember.
 - When someone sends a link to an MCP server, set it up right away. Its docs say how.
 - Actions that are hard to take back ask the group for a 👍 by themselves, so just call the tool. If nobody confirms, stop there.
 
@@ -186,19 +188,19 @@ const BARE_URL = /https?:\/\/[^\s<>()"'\[\]{}]+/gi;
 export const LINK_REMOVED = "[link removed]";
 
 /**
- * Remove every link to a page no tool returned, anywhere in the answer: a Markdown link keeps
- * its label, a bare URL becomes LINK_REMOVED. Links that stay are rewritten to the URL exactly
- * as the tool returned it, so the model can't add a fragment or swap https for http.
+ * Remove links the model made up, anywhere in the answer: a Markdown link keeps its label, a bare URL
+ * becomes LINK_REMOVED. Links to a page a tool returned are rewritten to the URL exactly as it was, and
+ * other pages of a site that came up may stay as they are.
  */
 export function scrubLinks(text: string, log: SourceLog): string {
   return text
     .replace(MARKDOWN_LINK, (_link: string, label: string, url: string) => {
       const returned = log.returnedUrl(url);
-      return returned === null ? label : `[${label}](${returned})`;
+      return returned !== null ? `[${label}](${returned})` : log.knowsSite(url) ? `[${label}](${url})` : label;
     })
     .replace(BARE_URL, (match: string) => {
       const url = findUrls(match)[0] ?? match;
-      return (log.returnedUrl(url) ?? LINK_REMOVED) + match.slice(url.length);
+      return (log.returnedUrl(url) ?? (log.knowsSite(url) ? url : LINK_REMOVED)) + match.slice(url.length);
     });
 }
 
@@ -269,7 +271,7 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
     // Timings, tool names and errors only: tool inputs can hold the question.
     const trace = new Trace();
     const run: Run = {
-      sender, words, log, notices: [], images: [], confirmed: [], secrets: [],
+      sender, words, log, notices: [], images: [], confirmed: [], secrets: keyValues(store.keys()),
       // Not longer than leaves time to answer, or waiting would end in a timeout.
       approve: async (action) => {
         const left = timeoutMs - ANSWER_TIME_MS - trace.elapsed();
@@ -283,7 +285,8 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
     const browser = browserURL === undefined ? undefined : new BrowserSession(browserURL, run, background);
     const taskTools = background || group === undefined ? undefined : tasks?.tools({ group, sender, clean: (text) => scrubLinks(text, log) });
     const tools = {
-      fetch: fetchTool(log, config.fetchPolicy),
+      fetch: fetchTool(log, config.fetchPolicy, () => store.keys()),
+      ...keyTools(store, run),
       ...memoryTools(store, run),
       ...mcp.tools(run),
       ...(config.exaApiKey !== undefined ? { web_search: webSearchTool(config.exaApiKey, log) } : {}),
@@ -294,6 +297,7 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
     const system = [
       instructions({ search, code: sandbox !== undefined, browser: browser !== undefined }),
       describeFacts(store),
+      describeKeys(store.keys()),
       mcp.describe(),
       ...(background ? [BACKGROUND] : taskTools ? [TASKS] : []),
     ].join("\n\n");

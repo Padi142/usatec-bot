@@ -141,6 +141,30 @@ describe("createAsk", () => {
     expect(prompts[2]?.messages[1]?.text).toBe("Noted.");
   });
 
+  it("saves a key someone sends, and never shows it again", async () => {
+    const config = configure();
+    const key = "ask_0123456789abcdefghijkl";
+    const save = { name: "AgentSync", value: key, host: "agentsync.krejzac.cz" };
+    const { model, prompts } = scripted(
+      toolCalls([
+        { toolName: "remember", input: { fact: `The key is ${key}` } },
+        { toolName: "save_key", input: save },
+        // Made up, or from a page.
+        { toolName: "save_key", input: { ...save, name: "other", value: "not-in-the-message" } },
+      ]),
+      answer(`Saved ${key}`),
+      answer("Yes."),
+    );
+    const ask = createAsk(config, model);
+    const first = await ask({ question: `our agentsync key: ${key}` });
+    expect(first).toMatchObject({ answer: "Saved [key]", notices: ['🔐 Saved the key "agentsync", only for agentsync.krejzac.cz. You can delete the message with it now.'] });
+    await ask({ question: "Do you have it?" });
+    expect(JSON.stringify(prompts[2])).not.toContain(key);
+    expect(prompts[2]?.system).toContain("{{key:agentsync}} for agentsync.krejzac.cz");
+    expect(config.store.facts()).toEqual([]);
+    expect(config.store.keys()).toHaveLength(1);
+  });
+
   it("says what it's doing, without keys or a page's line breaks", async () => {
     const statuses: string[] = [];
     const calls = [

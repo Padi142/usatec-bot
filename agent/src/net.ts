@@ -137,6 +137,8 @@ export type SafeRequestOptions = {
   maxBytes?: number;
   timeoutMs?: number;
   policy?: Policy;
+  /** Fail instead of following a redirect to another site, for requests with a key in them. */
+  sameSite?: boolean;
 };
 
 /** Headers that decide where a request goes or how its body is framed, which only this module sets. */
@@ -214,6 +216,7 @@ export async function safeRequest(raw: string, options: SafeRequestOptions = {})
           headers = Object.fromEntries(Object.entries(headers).filter(([name]) => !name.startsWith("content-")));
         }
         if (next.origin !== url.origin) {
+          if (options.sameSite) throw new FetchError(`The server redirected to another site, ${next.host}, which must not get the key`);
           if (body !== undefined) throw new FetchError("The server redirected the request body to another site");
           headers = Object.fromEntries(Object.entries(headers).filter(([name]) => !CREDENTIAL_HEADERS.test(name)));
         }

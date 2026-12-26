@@ -1,5 +1,6 @@
 import { tool } from "ai";
 import { z } from "zod";
+import { hideKeys } from "./redact.js";
 import type { Run } from "./run.js";
 import { MAX_FACTS_CHARS, type Store } from "./store.js";
 
@@ -14,6 +15,7 @@ export function memoryTools(store: Store, run: Run) {
         fact: z.string().min(1).max(500).describe("One short sentence that makes sense on its own, with names instead of pronouns"),
       }),
       execute: async ({ fact }) => {
+        if (hideKeys(fact) !== fact) return { error: "Facts are visible to everyone. Save keys with save_key instead" };
         const saved = store.addFact(fact, run.sender);
         if (saved === null) return { error: `Memory is full (${MAX_FACTS_CHARS} characters). Forget something that matters less first.` };
         run.notices.push(`🧠 Remembered: ${saved.fact}`);

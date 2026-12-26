@@ -3,7 +3,8 @@ import type { AddressInfo } from "node:net";
 import { text } from "node:stream/consumers";
 import type { InferToolInput } from "ai";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import type { Policy } from "../src/net.js";
+import { fillKeys } from "../src/keys.js";
+import { safeRequest, type Policy } from "../src/net.js";
 import { fetchTool, MAX_RESULT_CHARS, MAX_SEARCH_RESULTS, normalizeUrl, SourceLog, webSearchTool } from "../src/tools.js";
 
 describe("normalizeUrl", () => {
@@ -121,5 +122,40 @@ describe("fetchTool", () => {
     expect(await run({ url: "http://signal-api:8080/v1/about" })).toMatchObject({ error: expect.stringContaining("Not allowed") });
     expect(await run({ url: "http://internal.test/" })).toMatchObject({ error: expect.stringContaining("Not allowed") });
     expect(await run({ url: `${base}/inside` })).toMatchObject({ error: expect.stringContaining("Not allowed") });
+  });
+
+  describe("with a saved key", () => {
+    const VALUE = "ask_very/secret+123";
+    /** Reaches the test server as https, which it doesn't speak, so only the checks before that can pass. */
+    const send = (input: Partial<InferToolInput<ReturnType<typeof fetchTool>>> & { url: string }) =>
+      fetchTool(new SourceLog(), policy(), () => [{ name: "agentsync", value: VALUE, host: "site.test" }])
+        .execute?.({ method: "GET", links: false, ...input }, { toolCallId: "1", messages: [], context: {} });
+
+    it("never sends it to another site or without encryption", async () => {
+      const headers = { authorization: "Bearer {{key:agentsync}}" };
+      for (const url of [`${base}/page`, "https://evil.test/", "https://site.test.evil.test/", "https://evilsite.test/"]) {
+        expect([url, await send({ url, headers })]).toEqual([url, { url, error: 'The key "agentsync" can only be sent to https://site.test' }]);
+      }
+      expect(await send({ url: "https://evil.test/?k={{key:agentsync}}" })).toMatchObject({ error: expect.stringContaining("only be sent") });
+      expect(await send({ url: "https://evil.test/", method: "POST", body: "{{key:agentsync}}" })).toMatchObject({ error: expect.stringContaining("only be sent") });
+      expect(await send({ url: base, headers: { x: "{{key:other}}" } })).toMatchObject({ error: 'There\'s no saved key "other"' });
+      expect(received).toEqual([]);
+    });
+
+    it("fills it in for its own site and subdomains", () => {
+      const keys = [{ name: "agentsync", value: VALUE, host: "site.test" }];
+      expect(fillKeys(keys, "https://api.site.test/x", "Bearer {{key:AgentSync}}")).toBe(`Bearer ${VALUE}`);
+      expect(fillKeys(keys, "https://site.test/", "https://site.test/?k={{key:agentsync}}", encodeURIComponent)).toBe("https://site.test/?k=ask_very%2Fsecret%2B123");
+    });
+
+    it("hides it in what the service answers", async () => {
+      const echo = fetchTool(new SourceLog(), policy(), () => [{ name: "a", value: "/page", host: "site.test" }]);
+      expect(await echo.execute?.({ method: "GET", links: false, url: `${base}/page` }, { toolCallId: "1", messages: [], context: {} })).toMatchObject({ url: `${base}[key]` });
+    });
+  });
+
+  it("doesn't follow a redirect to another site with a key", async () => {
+    await expect(safeRequest(`${base}/away`, { policy: policy(), sameSite: true })).rejects.toThrow("must not get the key");
+    expect(received).toHaveLength(1);
   });
 });

@@ -71,10 +71,10 @@ describe("splitSources", () => {
     );
   });
 
-  it("links to the URL exactly as a tool returned it", () => {
-    // No added fragment, and no http in place of https.
+  it("links to the URL exactly as a tool returned it, and keeps other pages of a site that came up", () => {
+    // No added fragment.
     expect(splitSources("See https://en.wikipedia.org/wiki/Python#x or http://www.python.org/downloads/", log).answer).toBe(
-      `See https://en.wikipedia.org/wiki/Python or ${LINK_REMOVED}`,
+      "See https://en.wikipedia.org/wiki/Python or http://www.python.org/downloads/",
     );
   });
 

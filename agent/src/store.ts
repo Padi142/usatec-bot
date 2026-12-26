@@ -21,6 +21,12 @@ CREATE TABLE IF NOT EXISTS turns (
   question TEXT NOT NULL,
   answer   TEXT NOT NULL
 );
+-- Keys people gave the bot to use, each for one site. See src/keys.ts.
+CREATE TABLE IF NOT EXISTS keys (
+  name  TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  host  TEXT NOT NULL
+);
 -- The MCP servers the group shares. data is JSON and holds their credentials.
 CREATE TABLE IF NOT EXISTS mcp_servers (
   name TEXT PRIMARY KEY,
@@ -60,6 +66,8 @@ const Fact = z.object({ id: z.number(), fact: z.string(), added_by: z.string() }
 export type Fact = z.infer<typeof Fact>;
 const Turn = z.object({ sender: z.string(), question: z.string(), answer: z.string() });
 export type Turn = z.infer<typeof Turn>;
+const SavedKey = z.object({ name: z.string(), value: z.string(), host: z.string() });
+export type SavedKey = z.infer<typeof SavedKey>;
 const McpRow = z.object({ name: z.string(), data: z.string() });
 const Schedule = z.object({
   id: z.number(), group_id: z.string(), sender: z.string(), title: z.string(),
@@ -109,6 +117,21 @@ export class Store {
   /** Delete a fact and return it, or null if there's none with this id. */
   removeFact(id: number): Fact | null {
     return Fact.nullable().parse(this.#db.prepare("DELETE FROM facts WHERE id = ? RETURNING id, fact, added_by").get(id) ?? null);
+  }
+
+  keys(): SavedKey[] {
+    return z.array(SavedKey).parse(this.#db.prepare("SELECT name, value, host FROM keys ORDER BY name").all());
+  }
+
+  /** Save a key, in place of one with the same name. */
+  saveKey({ name, value, host }: SavedKey): SavedKey {
+    return SavedKey.parse(
+      this.#db.prepare("INSERT OR REPLACE INTO keys (name, value, host) VALUES (?, ?, ?) RETURNING name, value, host").get(name, value, host),
+    );
+  }
+
+  removeKey(name: string): boolean {
+    return this.#db.prepare("DELETE FROM keys WHERE name = ?").run(name).changes > 0;
   }
 
   addTurn({ sender, question, answer }: Turn): void {
