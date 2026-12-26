@@ -149,7 +149,8 @@ The group shares one sandbox, and it stays: files and installed packages are sti
 restart of the bot. It sleeps 15 minutes after its last run, wakes up in under a second, costs $0.13 per hour while awake,
 and is deleted after 30 days of sleep. Each question or job has variables of its own in it, so several can run
 at once, and a ❌ stops only the code of the one it's for. It has 2 GB of memory for all of them. When that runs out,
-running code is lost, but files aren't. Ask the bot to reset the sandbox to start with an empty one.
+running code is lost, but files aren't. The same goes for code that cuts the sandbox off, like a VPN that takes over all its traffic:
+the bot notices within about a minute and a half and reboots it for the next run. Ask the bot to reset the sandbox to start with an empty one.
 
 **MCP servers.** Mention the bot with the link of a hosted [MCP](https://modelcontextprotocol.io)
 server to connect it for the whole group. Everyone then uses it with the account of whoever connected

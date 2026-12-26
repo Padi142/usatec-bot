@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { CodeSession, GroupSandbox, MAX_OUTPUT_CHARS, runCodeTool, type Language } from "../src/sandbox.js";
 import { Store } from "../src/store.js";
 import { fakeSandboxes, fakeSession } from "./fake_sandbox.js";
@@ -63,6 +63,52 @@ describe("the group's sandbox", () => {
     await stopped.close();
     await expect(run).rejects.toThrow("stopped");
     expect(log.join()).not.toContain("too late");
+  });
+});
+
+describe("a sandbox that code broke", () => {
+  it("ends the run that cut it off, and reboots before the next one", async () => {
+    const { sandboxes, log, stuck } = fakeSandboxes({
+      run: (code) => (code === "vpn" ? (stuck.add("sandbox-1"), new Promise(() => undefined)) : {}),
+    });
+    const group = new GroupSandbox(sandboxes, new Store(":memory:"), 1);
+    const [culprit, bystander] = [new CodeSession(group), new CodeSession(group)];
+    await bystander.run("x = 1", python);
+    await expect(culprit.run("vpn", python)).rejects.toThrow("stopped answering");
+    await bystander.run("again", python);
+    expect(log.filter((line) => /^(create|reboot)/.test(line))).toEqual(["create sandbox-1", "reboot sandbox-1"]);
+    // Its variables are gone, so it's a new session.
+    const sessionOf = (code: string) => log.find((line) => line.endsWith(`: ${code}`))?.split(":")[0];
+    expect(sessionOf("again")).not.toBe(sessionOf("x = 1"));
+  });
+
+  it("reboots one that fell asleep while it was stuck", async () => {
+    const { sandboxes, log } = fakeSandboxes();
+    const session = new CodeSession(new GroupSandbox({ ...sandboxes, open: async () => "stuck" }, new Store(":memory:")));
+    await session.run("1", python);
+    await session.run("2", python);
+    expect(log).toContain("reboot sandbox-1");
+  });
+});
+
+describe("E2B's limit of an hour", () => {
+  it("starts a new hour in time, but not while someone else's code runs", async () => {
+    let finish = () => {};
+    const { sandboxes, log, time } = fakeSandboxes({ run: (code) => (code === "long" ? new Promise((done) => (finish = () => done({}))) : {}) });
+    const group = new GroupSandbox(sandboxes, new Store(":memory:"));
+    const long = new CodeSession(group).run("long", python);
+    await vi.waitFor(() => expect(log.at(-1)).toMatch("long"));
+    time.left = 300_000;
+    await new CodeSession(group).run("fits", python);
+    expect(log.join()).not.toContain("nap");
+
+    time.left = 30_000;
+    const waits = new CodeSession(group).run("waits", python);
+    await new Promise((done) => setTimeout(done, 20));
+    expect(log.join()).not.toContain("waits");
+    finish();
+    await Promise.all([long, waits]);
+    expect(log.slice(-2)).toEqual(["nap sandbox-1", expect.stringContaining("waits")]);
   });
 });
 

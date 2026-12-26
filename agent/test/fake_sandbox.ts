@@ -7,6 +7,9 @@ type Run = (code: string, envs: Record<string, string> | undefined, language: La
 /** Fake sandboxes. `log` has what happened to them, in order. */
 export function fakeSandboxes({ run = () => ({}), files = {}, home }: { run?: Run; files?: Record<string, Uint8Array>; home?: Runner["home"] } = {}) {
   const log: string[] = [];
+  /** Sandboxes that code cut off, and how long each one has left. */
+  const stuck = new Set<string>();
+  const time = { left: 3_600_000 };
   /** The contexts of each sandbox that exists. */
   const alive = new Map<string, Map<string, Language>>();
   let ids = 0;
@@ -29,6 +32,9 @@ export function fakeSandboxes({ run = () => ({}), files = {}, home }: { run?: Ru
         return { logs: { stdout: [], stderr: [] }, results: [], ...(await run(code, envs, contexts().get(context.id) ?? "python")) };
       },
       files: { read: async (path) => files[path] ?? Promise.reject(new Error("not found")) },
+      isAnswering: async () => !stuck.has(sandboxId),
+      timeLeft: async () => time.left,
+      flush: async () => undefined,
       ...(home ? { home } : {}),
     };
   };
@@ -40,9 +46,20 @@ export function fakeSandboxes({ run = () => ({}), files = {}, home }: { run?: Ru
       return wrap(id);
     },
     open: async (id) => (alive.has(id) ? wrap(id) : null),
+    reboot: async (id) => {
+      stuck.delete(id);
+      alive.set(id, new Map());
+      log.push(`reboot ${id}`);
+      return wrap(id);
+    },
+    nap: async (id) => {
+      time.left = 3_600_000;
+      log.push(`nap ${id}`);
+      return wrap(id);
+    },
     remove: async (id) => void (alive.delete(id), log.push(`remove ${id}`)),
   };
-  return { sandboxes, log, alive };
+  return { sandboxes, log, alive, stuck, time };
 }
 
 export const fakeSession = (options?: Parameters<typeof fakeSandboxes>[0]) =>
