@@ -17,6 +17,8 @@ export class BrowserSession {
   constructor(
     private readonly baseURL: string,
     private readonly run: Run,
+    /** Whether it belongs to a background job, which gives way to questions. */
+    private readonly background = false,
   ) {}
 
   async #post(path: string, body: object, signal?: AbortSignal): Promise<unknown> {
@@ -36,7 +38,7 @@ export class BrowserSession {
     try {
       let approved: string | undefined;
       for (let asked = 0; ; asked++) {
-        const request: ActRequest = { session: this.#id, action, ...(approved !== undefined ? { approved } : {}) };
+        const request: ActRequest = { session: this.#id, action, background: this.background, ...(approved !== undefined ? { approved } : {}) };
         const result = ActResponse.parse(await this.#post("/act", request, signal));
         if ("confirm" in result) {
           if (asked >= MAX_CONFIRMATIONS) return { error: "The page keeps changing, so nothing was done. Read it again" };

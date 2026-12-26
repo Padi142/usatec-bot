@@ -57,6 +57,8 @@ export type Session = {
 };
 
 type OpenSession = Session & {
+  /** Belongs to a background job. */
+  background: boolean;
   lastUsed: number;
   inOrder: ReturnType<typeof createQueue>;
   /** Rejects once the session ends, whatever the reason. */
@@ -71,9 +73,12 @@ export function createBrowserSessions(options: { executablePath?: string | undef
   // One start at a time, so parallel actions can't exceed the limit or start the same session twice.
   const startInOrder = createQueue();
 
-  async function start(id: string): Promise<OpenSession> {
+  async function start(id: string, background: boolean): Promise<OpenSession> {
     while (sessions.size >= LIMITS.sessions) {
-      const oldest = [...sessions.values()].reduce((a, b) => (a.lastUsed <= b.lastUsed ? a : b));
+      if (background) throw new BrowserError("Other questions are using the browser right now. Go on without it, or try again later");
+      const all = [...sessions.values()];
+      const jobs = all.filter((s) => s.background);
+      const oldest = (jobs.length > 0 ? jobs : all).reduce((a, b) => (a.lastUsed <= b.lastUsed ? a : b));
       await oldest.close("The browser was closed to make room for a newer one");
     }
     const proxy = await createEgressProxy({ maxBytes: LIMITS.bytesPerSession, ...options.egress });
@@ -118,6 +123,7 @@ export function createBrowserSessions(options: { executablePath?: string | undef
       const session: OpenSession = {
         page: () => context.pages().at(-1) ?? first,
         proxy,
+        background,
         sensitive: false,
         acceptedDialog: undefined,
         declinedDialog: undefined,
@@ -159,8 +165,8 @@ export function createBrowserSessions(options: { executablePath?: string | undef
    * Run one task at a time in a session, started if there's none and `create` is set. A task that takes
    * too long ends the session: that's the only way to be sure the page does nothing more.
    */
-  async function use<T>(id: string, create: boolean, task: (session: Session) => Promise<T>): Promise<T> {
-    const session = await startInOrder(async () => sessions.get(id) ?? (create ? await start(id) : undefined));
+  async function use<T>(id: string, create: boolean, task: (session: Session) => Promise<T>, background = false): Promise<T> {
+    const session = await startInOrder(async () => sessions.get(id) ?? (create ? await start(id, background) : undefined));
     if (session === undefined) throw new BrowserError("No page is open. Open one with browser_open first");
     return session.inOrder(async () => {
       session.touch();

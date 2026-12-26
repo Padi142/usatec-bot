@@ -5,9 +5,13 @@ import { APICallError, RetryError } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import { ANSWER_TIME_MS, AskError, askPrompt, createAsk, LAST_STEP, MAX_STEPS, TOTAL_TIMEOUT_MS } from "../src/agent.js";
+import {
+  ANSWER_TIME_MS, AskError, askPrompt, createAsk, JOB_TIMEOUT_MS, LAST_STEP, MAX_MODEL_CALLS, MAX_STEPS, TOTAL_TIMEOUT_MS,
+} from "../src/agent.js";
+import { createApprovals } from "../src/approvals.js";
 import { createMcpServers } from "../src/mcp/servers.js";
 import { Store } from "../src/store.js";
+import { createTasks } from "../src/tasks.js";
 
 /** A fresh configuration, with an empty memory. */
 function configure() {
@@ -150,6 +154,44 @@ describe("createAsk", () => {
     expect(statuses).toEqual(["🔌 Using linear: list issues", "🌐 Reading 10.0.0.1", "🔌 Looking at what [key] can do"]);
   });
 
+  it("gives a background job only its instructions and no way to start more work, and remembers its result", async () => {
+    const base = configure();
+    const config = { ...base, tasks: createTasks(base.store, createApprovals()) };
+    const { model, prompts } = scripted(answer("Hi."), answer("Token abc123def456 works."), answer("Yes."));
+    const ask = createAsk(config, model);
+    const toolsOfCall = (call: number) => model().doGenerateCalls[call]?.tools?.map(({ name }) => name) ?? [];
+    await ask({ question: "Hello", sender: "Bob", group: "group-id" });
+    await ask({ question: "Try it", sender: "Bob" }, { background: true });
+    await ask({ question: "Did it work?", sender: "Eve", group: "group-id" });
+    expect(toolsOfCall(0)).toContain("start_job");
+    expect(toolsOfCall(1)).toContain("fetch");
+    expect(toolsOfCall(1).filter((name) => /job|remind|schedule|task/.test(name))).toEqual([]);
+    expect(prompts[1]?.messages).toEqual([{ role: "user", text: expect.stringContaining("Try it") }]);
+    expect(prompts[1]?.system).toContain("This is a background job");
+    expect(prompts[2]?.messages.slice(2, 4).map(({ text }) => text)).toEqual(["[Bob]\n[background job] Try it", "Token [key] works."]);
+    // The model has no use for the group's id.
+    expect(JSON.stringify(model().doGenerateCalls)).not.toContain("group-id");
+  });
+
+  it("leaves room on the API key, however many questions and jobs run", async () => {
+    let running = 0;
+    let most = 0;
+    const llm = http.createServer(async (req, res) => {
+      most = Math.max(most, ++running);
+      await json(req);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      running--;
+      const message = { role: "assistant", content: "Hi." };
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ choices: [{ index: 0, message, finish_reason: "stop" }] }));
+    });
+    await new Promise<void>((done) => llm.listen(0, "127.0.0.1", done));
+    const ask = createAsk({ ...configure(), baseURL: `http://127.0.0.1:${(llm.address() as AddressInfo).port}/v1` });
+    const answers = await Promise.all([1, 2, 3, 4, 5].map((n) => ask({ question: String(n) }, { background: n === 1 })));
+    llm.close();
+    expect(answers.map(({ answer }) => answer)).toEqual(Array(5).fill("Hi."));
+    expect(most).toBe(MAX_MODEL_CALLS);
+  });
+
   it("doesn't save keys people sent, whether a tool got them or not", async () => {
     const config = configure();
     const ask = createAsk(config, scripted(answer("Which server is abc123def456 for?")).model);
@@ -259,12 +301,15 @@ describe("createAsk", () => {
       expect(calls[0]?.system).not.toContain(LAST_STEP);
     });
 
-    it("when time is running out", async () => {
+    it.each([
+      [false, TOTAL_TIMEOUT_MS],
+      [true, JOB_TIMEOUT_MS],
+    ])("when time is running out (background: %s)", async (background, timeout) => {
       vi.useFakeTimers({ toFake: ["Date"] });
       // Each model call takes a minute.
       const { model, calls } = toolHappy(() => vi.setSystemTime(Date.now() + 60_000));
-      await createAsk(configure(), () => model)({ question: "q" });
-      const lastWithTools = Math.ceil((TOTAL_TIMEOUT_MS - ANSWER_TIME_MS) / 60_000);
+      await createAsk(configure(), () => model)({ question: "q" }, { background });
+      const lastWithTools = Math.ceil((timeout - ANSWER_TIME_MS) / 60_000);
       expect(calls.map((c) => c.tools > 0)).toEqual([...Array<boolean>(lastWithTools).fill(true), false]);
     });
   });

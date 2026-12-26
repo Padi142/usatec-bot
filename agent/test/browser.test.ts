@@ -82,12 +82,12 @@ const sessions = createBrowserSessions({
   },
 });
 
-/** One question's browser. */
-function start() {
+/** One question's browser, or a background job's. */
+function start(background = false) {
   const session = randomUUID();
   let snapshot = "";
   async function run(action: Action, approved?: string): Promise<ActResponse> {
-    const response = await act(sessions, { session, action, ...(approved !== undefined ? { approved } : {}) });
+    const response = await act(sessions, { session, action, background, ...(approved !== undefined ? { approved } : {}) });
     if ("page" in response) snapshot = response.page.snapshot;
     return response;
   }
@@ -254,6 +254,18 @@ describe.skipIf(!hasBrowser)("browser", { timeout: 30_000 }, () => {
     const response = await run({ type: "screenshot" });
     if (!("image" in response)) throw new Error(JSON.stringify(response));
     expect(Buffer.from(response.image, "base64").subarray(0, 3)).toEqual(Buffer.from([0xff, 0xd8, 0xff]));
+  });
+
+  it("gives a background job's browser to a question that needs it, and never the other way round", async () => {
+    const [job, first, second, later] = [start(true), start(), start(), start(true)];
+    const url = "http://shop.test/next";
+    await job.open(url);
+    await first.open(url);
+    await job.open(url); // Used last, but it still has to go.
+    expect(await second.open(url)).toHaveProperty("page");
+    expect(await job.run({ type: "read", offset: 0 })).toEqual({ error: expect.stringContaining("No page is open") });
+    expect(await later.open(url)).toEqual({ error: expect.stringContaining("Other questions are using the browser") });
+    expect(await first.run({ type: "read", offset: 0 })).toHaveProperty("page");
   });
 
   it("closes a session that was still starting", async () => {

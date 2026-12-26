@@ -30,6 +30,8 @@ export const ActRequest = z.object({
   /** Any unguessable id. The first action with it starts a fresh browser. */
   session: z.uuid(),
   action: Action,
+  /** For a background job. It never takes the browser away from a question, but a question can take a job's. */
+  background: z.boolean().optional(),
   /** The token of the confirmation people gave. The action only runs if it would still do the same. */
   approved: z.string().optional(),
 });

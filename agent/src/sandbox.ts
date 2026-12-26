@@ -6,7 +6,7 @@ import { truncate } from "./text.js";
 
 export const MAX_OUTPUT_CHARS = 4_000;
 export const RUN_TIMEOUT_MS = 300_000;
-/** E2B kills the sandbox after this, even if close() never runs. Longer than a whole question. */
+/** E2B kills the sandbox after this, even if close() never runs. As long as a whole background job. */
 const SANDBOX_LIFETIME_MS = 900_000;
 
 export const LANGUAGES = ["python", "javascript", "bash"] as const;

@@ -1,8 +1,12 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
+import { z } from "zod";
 import { AskError, AskRequest, LINK_REMOVED, splitSources, type Ask } from "../src/agent.js";
 import { redact } from "../src/redact.js";
+import { createApprovals } from "../src/approvals.js";
+import { Store } from "../src/store.js";
+import { createTasks } from "../src/tasks.js";
 import { createHandler, MAX_BODY_BYTES, MAX_CONCURRENT } from "../src/server.js";
 import { SourceLog } from "../src/tools.js";
 
@@ -175,6 +179,32 @@ describe("handler", () => {
     expect(JSON.parse((await reader?.read())?.value ?? "")).toMatchObject({ type: "answer", answer: approved ? "Bought" : "Didn't" });
     // Only the first decision counts.
     expect((await decide(first.id)).status).toBe(404);
+  });
+
+  it("hands the bot messages until it confirms them, and passes on what the group decides for a job", async () => {
+    const store = new Store(":memory:");
+    const approvals = createApprovals();
+    const tasks = createTasks(store, approvals);
+    const capabilities = { search: false, code: false, browser: false, defaultModel: "agentic" };
+    server = http.createServer(createHandler(ok, capabilities, { approvals, tasks }));
+    await new Promise<void>((resolve) => server?.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const call = (path: string, body: object) => fetch(`${url}${path}`, { method: "POST", body: JSON.stringify(body) });
+    store.addJob({ group_id: "g", sender: "Bob", title: "Shopping", prompt: "Buy cheese" });
+    store.addPost({ group_id: "g", text: "Žluťoučký kůň" });
+    const first = { id: "post:1", group: "g", text: "Žluťoučký kůň", markdown: false, images: [] };
+    expect(await (await call("/outbox", {})).json()).toEqual(first);
+    expect(await (await call("/outbox", {})).json()).toEqual(first);
+    let confirmed: boolean | undefined;
+    tasks.start(async (request, options) => {
+      confirmed = await options?.approve?.("Buy cheese", 60_000);
+      return ok(request);
+    }, "agentic");
+    const request = z.object({ approval: z.string() }).parse(await (await call("/outbox", { sent: "post:1" })).json());
+    expect((await call(`/approvals/${request.approval}`, { approved: true })).status).toBe(200);
+    expect(await (await call("/outbox", {})).json()).toMatchObject({ id: "post:2", text: expect.stringContaining("✅ J1 for Bob: Shopping") });
+    expect(confirmed).toBe(true);
+    expect((await call("/outbox", { nonsense: 1 })).status).toBe(400);
   });
 
   it("turns away requests past the concurrency limit", async () => {

@@ -1,13 +1,17 @@
 /**
  * The agent behind mentions and /ask, for the bot on the compose network only.
  *
- *   POST /ask {question, sender?, picture?, quote?: {text?, raw?, picture?}, model?}
+ *   POST /ask {question, group?, sender?, picture?, quote?: {text?, raw?, picture?}, model?}
  *     -> 200 with one JSON object per line, as things happen:
  *        {type: "status", status}  what it's doing right now, for people who wait
  *        {type: "approval", id, action}  the group has to confirm this, see below
  *        {type: "answer", answer, sources: [{title, url}], search, model, notices, images}
  *        {type: "error", error, report, notices}  tools_unsupported, model_error, empty_answer or timeout
  *   POST /approvals/<id> {approved} -> 200 {ok: true}, or 404 when it's no longer waiting
+ *   POST /outbox {sent?, failed?} -> the next message to post in a group, without a question
+ *     200 {id, group, text, markdown, images, approval?}, or 204 when nothing came up for a while.
+ *     The bot calls this all the time. It says which message it posted, or couldn't, with the next
+ *     call. approval is the id for /approvals when the group has to confirm text. See src/tasks.ts.
  *   GET /health -> 200 {ok: true, search, code, browser}
  *
  * The last line is always the answer or an error. report is plain text saying what went wrong,
@@ -15,27 +19,26 @@
  * request), 413 (too big) or 429 (busy) instead.
  */
 
-import { randomUUID } from "node:crypto";
 import http from "node:http";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { AskError, AskRequest, createAsk, type Ask, type Capabilities } from "./agent.js";
+import { createApprovals, type Approvals } from "./approvals.js";
 import { createMcpServers } from "./mcp/servers.js";
 import { redact } from "./redact.js";
 import { startE2bSandbox } from "./sandbox.js";
 import { formatFailure } from "./report.js";
 import { Store } from "./store.js";
+import { createTasks, Outcome, type Tasks } from "./tasks.js";
 
 /**
- * The bot sends at most 9200 characters: a 4000-character question, a name of 200, a picture of
- * 1000, and a quote of 2000 in raw and 2000 in text and picture together. JSON takes at most
+ * The bot sends at most 9300 characters: a 4000-character question, a name of 200, a group id of
+ * 100, a picture of 1000, and a quote of 2000 in raw and 2000 in text and picture together. JSON takes at most
  * 6 bytes for one (\u0001), so under 64 KB.
  */
 export const MAX_BODY_BYTES = 64 * 1024;
 /** Questions answered at once. The bot has its own limits too; this caps anything else on the network. */
 export const MAX_CONCURRENT = 2;
-/** How long the group has to confirm an action. It counts towards the question's time limit. */
-export const APPROVAL_TIMEOUT_MS = 180_000;
 
 function send(res: http.ServerResponse, status: number, body: object): void {
   res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
@@ -56,14 +59,16 @@ async function readBody(req: http.IncomingMessage): Promise<string> {
 }
 
 /** The request handler, separate from listening so tests can drive it. */
-export function createHandler(ask: Ask, { defaultModel, ...capabilities }: Capabilities & { defaultModel: string }) {
+export function createHandler(
+  ask: Ask,
+  { defaultModel, ...capabilities }: Capabilities & { defaultModel: string },
+  { approvals = createApprovals(), tasks }: { approvals?: Approvals; tasks?: Tasks } = {},
+) {
   let running = 0;
-  /** Actions waiting for the group, by id. */
-  const approvals = new Map<string, (approved: boolean) => void>();
   return async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
     if (req.method === "GET" && req.url === "/health") return send(res, 200, { ok: true, ...capabilities });
     const approvalId = /^\/approvals\/([0-9a-f-]{36})$/.exec(req.url ?? "")?.[1];
-    if (req.url !== "/ask" && approvalId === undefined) return send(res, 404, { error: "not_found" });
+    if (req.url !== "/ask" && req.url !== "/outbox" && approvalId === undefined) return send(res, 404, { error: "not_found" });
     if (req.method !== "POST") return send(res, 405, { error: "method_not_allowed" });
 
     let json: unknown;
@@ -75,19 +80,25 @@ export function createHandler(ask: Ask, { defaultModel, ...capabilities }: Capab
     if (approvalId !== undefined) {
       const decision = z.strictObject({ approved: z.boolean() }).safeParse(json);
       if (!decision.success) return send(res, 400, { error: "invalid_request" });
-      const decide = approvals.get(approvalId);
-      if (decide === undefined) return send(res, 404, { error: "not_found" });
-      decide(decision.data.approved);
+      if (!approvals.decide(approvalId, decision.data.approved)) return send(res, 404, { error: "not_found" });
       return send(res, 200, { ok: true });
+    }
+    // Stop working or waiting when the bot gives up on the request.
+    const abort = new AbortController();
+    res.on("close", () => abort.abort());
+    if (req.url === "/outbox") {
+      const outcome = Outcome.safeParse(json);
+      if (!outcome.success) return send(res, 400, { error: "invalid_request" });
+      if (tasks === undefined) return send(res, 404, { error: "not_found" });
+      tasks.settle(outcome.data);
+      const message = await tasks.next(abort.signal);
+      return message === null ? void res.writeHead(204).end() : send(res, 200, message);
     }
     const parsed = AskRequest.safeParse(json);
     if (!parsed.success) return send(res, 400, { error: "invalid_request", issues: parsed.error.issues.map((i) => i.message) });
 
     if (running >= MAX_CONCURRENT) return send(res, 429, { error: "busy" });
     running++;
-    // Stop working when the bot gives up on the request.
-    const abort = new AbortController();
-    res.on("close", () => abort.abort());
     const started = Date.now();
     res.writeHead(200, { "content-type": "application/x-ndjson" });
     // The bot's HTTP client also ends lines at these characters, which JSON leaves as they are.
@@ -95,20 +106,7 @@ export function createHandler(ask: Ask, { defaultModel, ...capabilities }: Capab
       JSON.stringify(event).replace(/[\u0085\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
     const emit = (event: object) => void (res.writableEnded || res.write(`${line(event)}\n`));
     const approve = (action: string, timeLeftMs: number) =>
-      new Promise<boolean>((resolve) => {
-        const id = randomUUID();
-        const decide = (approved: boolean) => {
-          clearTimeout(timer);
-          abort.signal.removeEventListener("abort", decline);
-          approvals.delete(id);
-          resolve(approved);
-        };
-        const decline = () => decide(false);
-        const timer = setTimeout(decline, Math.min(APPROVAL_TIMEOUT_MS, timeLeftMs));
-        abort.signal.addEventListener("abort", decline);
-        approvals.set(id, decide);
-        emit({ type: "approval", id, action });
-      });
+      approvals.ask(abort.signal, timeLeftMs, (id) => emit({ type: "approval", id, action }));
     try {
       const answer = await ask(parsed.data, {
         signal: abort.signal,
@@ -145,6 +143,8 @@ function main(): void {
   const e2bApiKey = process.env["E2B_API_KEY"]?.trim() || undefined;
   const browserURL = process.env["BROWSER_URL"]?.trim().replace(/\/+$/, "") || undefined;
   const store = new Store(process.env["DB_PATH"]?.trim() || "agent.db");
+  const approvals = createApprovals();
+  const tasks = createTasks(store, approvals);
   const defaultModel = process.env["ASK_MODEL"]?.trim() || "agentic";
   const ask = createAsk({
     baseURL: (process.env["LLM_BASE_URL"]?.trim() || "https://llm.ai.e-infra.cz/v1").replace(/\/+$/, ""),
@@ -154,15 +154,17 @@ function main(): void {
     startSandbox: e2bApiKey === undefined ? undefined : startE2bSandbox(e2bApiKey),
     store,
     mcp: createMcpServers(store),
+    tasks,
     browserURL,
   });
+  tasks.start(ask, defaultModel);
   const port = Number(process.env["PORT"] ?? 8787);
   const handler = createHandler(ask, {
     search: exaApiKey !== undefined,
     code: e2bApiKey !== undefined,
     browser: browserURL !== undefined,
     defaultModel,
-  });
+  }, { approvals, tasks });
   http
     .createServer((req, res) => {
       handler(req, res).catch((err: unknown) => {

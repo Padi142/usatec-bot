@@ -26,6 +26,34 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
   name TEXT PRIMARY KEY,
   data TEXT NOT NULL
 );
+-- Reminders and scheduled prompts, see src/tasks.ts. next_run is in milliseconds since 1970 and
+-- only moves on once the run happened, so whatever was missed is simply still due.
+CREATE TABLE IF NOT EXISTS schedules (
+  id       INTEGER PRIMARY KEY AUTOINCREMENT,
+  group_id TEXT NOT NULL,
+  sender   TEXT NOT NULL,
+  title    TEXT NOT NULL, -- what a reminder says, or what a scheduled prompt is called
+  prompt   TEXT,          -- NULL for a reminder
+  cron     TEXT,          -- NULL for one that runs once
+  next_run INTEGER NOT NULL
+);
+-- Background jobs that are queued or running. Finished ones are deleted.
+CREATE TABLE IF NOT EXISTS jobs (
+  id       INTEGER PRIMARY KEY AUTOINCREMENT,
+  group_id TEXT NOT NULL,
+  sender   TEXT NOT NULL,
+  title    TEXT NOT NULL,
+  prompt   TEXT NOT NULL,
+  running  INTEGER NOT NULL DEFAULT 0
+);
+-- Messages the bot hasn't posted yet.
+CREATE TABLE IF NOT EXISTS outbox (
+  id       INTEGER PRIMARY KEY AUTOINCREMENT,
+  group_id TEXT NOT NULL,
+  text     TEXT NOT NULL,
+  markdown INTEGER NOT NULL,
+  images   TEXT NOT NULL -- a JSON array of JPEG pictures in base64
+);
 `;
 
 const Fact = z.object({ id: z.number(), fact: z.string(), added_by: z.string() });
@@ -33,11 +61,25 @@ export type Fact = z.infer<typeof Fact>;
 const Turn = z.object({ sender: z.string(), question: z.string(), answer: z.string() });
 export type Turn = z.infer<typeof Turn>;
 const McpRow = z.object({ name: z.string(), data: z.string() });
+const Schedule = z.object({
+  id: z.number(), group_id: z.string(), sender: z.string(), title: z.string(),
+  prompt: z.string().nullable(), cron: z.string().nullable(), next_run: z.number(),
+});
+export type Schedule = z.infer<typeof Schedule>;
+const Job = z.object({ id: z.number(), group_id: z.string(), sender: z.string(), title: z.string(), prompt: z.string(), running: z.number() });
+export type Job = z.infer<typeof Job>;
+const Post = z.object({
+  group_id: z.string(),
+  text: z.string(),
+  markdown: z.number().transform(Boolean),
+  images: z.string().transform((json) => z.array(z.string()).parse(JSON.parse(json))),
+});
+export type Post = z.infer<typeof Post>;
 
 // One line per fact, so a fact can't pass itself off as a section of the instructions.
-const toLine = (text: string) => text.replace(/\s+/g, " ").trim();
+export const toLine = (text: string) => text.replace(/\s+/g, " ").trim();
 
-/** What the agent remembers between questions: facts, its own conversation and the shared MCP servers. */
+/** What the agent keeps between questions: facts, its own conversation, the shared MCP servers, and what it still has to do or say. */
 export class Store {
   readonly #db: DatabaseSync;
 
@@ -99,5 +141,83 @@ export class Store {
 
   removeMcpServer(name: string): boolean {
     return this.#db.prepare("DELETE FROM mcp_servers WHERE name = ?").run(name).changes > 0;
+  }
+
+  /** Make several changes that a crash can't separate. */
+  transaction<T>(work: () => T): T {
+    this.#db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = work();
+      this.#db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.#db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /** Every reminder and scheduled prompt, the next one first. */
+  schedules(): Schedule[] {
+    return z.array(Schedule).parse(this.#db.prepare("SELECT * FROM schedules ORDER BY next_run, id").all());
+  }
+
+  addSchedule({ group_id, sender, title, prompt, cron, next_run }: Omit<Schedule, "id">): Schedule {
+    return Schedule.parse(
+      this.#db
+        .prepare("INSERT INTO schedules (group_id, sender, title, prompt, cron, next_run) VALUES (?, ?, ?, ?, ?, ?) RETURNING *")
+        .get(group_id, toLine(sender), title, prompt, cron, next_run),
+    );
+  }
+
+  removeSchedule(id: number): void {
+    this.#db.prepare("DELETE FROM schedules WHERE id = ?").run(id);
+  }
+
+  rescheduleTo(id: number, nextRun: number): void {
+    this.#db.prepare("UPDATE schedules SET next_run = ? WHERE id = ?").run(nextRun, id);
+  }
+
+  /** Every queued or running job, oldest first. */
+  jobs(): Job[] {
+    return z.array(Job).parse(this.#db.prepare("SELECT * FROM jobs ORDER BY id").all());
+  }
+
+  addJob({ group_id, sender, title, prompt }: Omit<Job, "id" | "running">): Job {
+    return Job.parse(
+      this.#db
+        .prepare("INSERT INTO jobs (group_id, sender, title, prompt) VALUES (?, ?, ?, ?) RETURNING *")
+        .get(group_id, toLine(sender), title, prompt),
+    );
+  }
+
+  /** Mark the oldest queued job as running and return it, or null when none is queued. */
+  startNextJob(): Job | null {
+    return Job.nullable().parse(
+      this.#db.prepare("UPDATE jobs SET running = 1 WHERE id = (SELECT MIN(id) FROM jobs WHERE running = 0) RETURNING *").get() ?? null,
+    );
+  }
+
+  /** False when it's already gone, for example because someone cancelled it. */
+  removeJob(id: number): boolean {
+    return this.#db.prepare("DELETE FROM jobs WHERE id = ?").run(id).changes > 0;
+  }
+
+  /** The ids of the messages the bot hasn't posted yet, oldest first. */
+  unsentPosts(): number[] {
+    return z.array(z.object({ id: z.number() })).parse(this.#db.prepare("SELECT id FROM outbox ORDER BY id").all()).map(({ id }) => id);
+  }
+
+  post(id: number): Post {
+    return Post.parse(this.#db.prepare("SELECT group_id, text, markdown, images FROM outbox WHERE id = ?").get(id));
+  }
+
+  addPost({ group_id, text, markdown = false, images = [] }: Pick<Post, "group_id" | "text"> & Partial<Post>): void {
+    this.#db
+      .prepare("INSERT INTO outbox (group_id, text, markdown, images) VALUES (?, ?, ?, ?)")
+      .run(group_id, text, Number(markdown), JSON.stringify(images));
+  }
+
+  removePost(id: number): void {
+    this.#db.prepare("DELETE FROM outbox WHERE id = ?").run(id);
   }
 }

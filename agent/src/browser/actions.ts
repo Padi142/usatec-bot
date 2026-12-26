@@ -167,7 +167,7 @@ async function readPage({ page: current, proxy }: Session, offset: number): Prom
 const tokenFor = (...parts: unknown[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 
 /** Do one action, or say what has to be confirmed first. Never throws. */
-export async function act(sessions: BrowserSessions, { session: id, action, approved }: ActRequest): Promise<ActResponse> {
+export async function act(sessions: BrowserSessions, { session: id, action, background, approved }: ActRequest): Promise<ActResponse> {
   try {
     return await sessions.use(id, action.type === "open", async (session) => {
       if (action.type === "read") return readPage(session, action.offset);
@@ -192,7 +192,7 @@ export async function act(sessions: BrowserSessions, { session: id, action, appr
         return { confirm: `${planned.description}\nThe page then asks ${quote(question)}, which I'd accept.`, token: tokenFor(token, question) };
       }
       return readPage(session, 0);
-    });
+    }, background);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     // Playwright adds a log to its messages, which can quote the page at length.

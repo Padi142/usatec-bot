@@ -178,6 +178,9 @@ importers:
       ai:
         specifier: ^7.0.184
         version: 7.0.184(zod@4.6.7)
+      croner:
+        specifier: ^11.2.1
+        version: 11.2.1
       html-to-text:
         specifier: ^10.0.1
         version: 10.0.1
@@ -585,6 +588,10 @@ packages:
 
   compare-versions@6.1.1:
     resolution: {integrity: sha512-4hm4VPpIecmlg59CHXnRDnqGplJFrbLG4aFEl5vl6cK1u76ws3LLvX7ikFnTDl5vo39sjWD6AaDPYodJp/NNHg==}
+
+  croner@11.2.1:
+    resolution: {integrity: sha512-hjI6YpuuHXKEuNp6JvNqqtz0KUxgTFGBoqQQ9A77kN5kF+INZdQoqFI9J7nQF8H9LXK/vKMVBt27X2qSljrd5A==}
+    engines: {node: '>=18.0'}
 
   cross-spawn@7.1.2:
     resolution: {integrity: sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg==}
@@ -1235,6 +1242,8 @@ snapshots:
   chownr@3.0.0: {}
 
   compare-versions@6.1.1: {}
+
+  croner@11.2.1: {}
 
   cross-spawn@7.1.2:
     dependencies:
