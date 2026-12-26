@@ -5,9 +5,9 @@ import { redact } from "./redact.js";
 import { truncate } from "./text.js";
 
 export const MAX_OUTPUT_CHARS = 4_000;
-export const RUN_TIMEOUT_MS = 300_000;
-/** E2B kills the sandbox after this, even if close() never runs. As long as a whole background job. */
-const SANDBOX_LIFETIME_MS = 900_000;
+export const RUN_TIMEOUT_MS = 600_000;
+/** E2B kills the sandbox this long after its last run started, even if close() never runs. An hour is the most every plan allows. */
+const SANDBOX_LIFETIME_MS = 3_600_000;
 
 export const LANGUAGES = ["python", "javascript", "bash"] as const;
 export type Language = (typeof LANGUAGES)[number];
@@ -22,6 +22,8 @@ export type Runner = {
     results: { text?: string | undefined }[];
     error?: { name: string; value: string; traceback: string } | undefined;
   }>;
+  /** Keep it for this long from now on. */
+  setTimeout(ms: number): Promise<unknown>;
   kill(): Promise<unknown>;
 };
 
@@ -75,6 +77,8 @@ export function runCodeTool(session: SandboxSession) {
     execute: async ({ language, code }) => {
       try {
         const sandbox = await session.get();
+        // Long questions can outlive it. E2B refuses that on some plans, and then it just ends at its time.
+        await sandbox.setTimeout(SANDBOX_LIFETIME_MS).catch(() => undefined);
         const run = await sandbox.runCode(code, { language, timeoutMs: RUN_TIMEOUT_MS });
         const results = run.results.flatMap((r) => (r.text === undefined ? [] : [r.text]));
         const error = run.error && `${run.error.name}: ${run.error.value}\n${run.error.traceback}`;
@@ -85,7 +89,9 @@ export function runCodeTool(session: SandboxSession) {
           ...(error ? { error: truncate(error, MAX_OUTPUT_CHARS) } : {}),
         };
       } catch (err) {
-        return { error: `The sandbox failed: ${redact(err instanceof Error ? err.message : String(err))}` };
+        // It may have reached its time limit, so the next run starts a fresh one.
+        await session.close();
+        return { error: `The sandbox failed, and the next run gets a new, empty one: ${redact(err instanceof Error ? err.message : String(err))}` };
       }
     },
   });

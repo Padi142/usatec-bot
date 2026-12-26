@@ -13,7 +13,7 @@
 import { EventEmitter } from "node:events";
 import { tool } from "ai";
 import { z } from "zod";
-import { AskError, savedQuestion, type Ask } from "./agent.js";
+import { AskError, AskRequest, savedQuestion, type Ask } from "./agent.js";
 import type { Approvals } from "./approvals.js";
 import { formatFailure } from "./report.js";
 import { toLine, type Job, type Schedule, type Store } from "./store.js";
@@ -36,7 +36,12 @@ const RETRY_MS = 60_000;
 const MAX_RETRY_MS = 3_600_000;
 
 /** What became of the message the bot got last. */
-export const Outcome = z.strictObject({ sent: z.string().optional(), failed: z.string().optional() });
+export const Outcome = z.strictObject({
+  sent: z.string().optional(),
+  failed: z.string().optional(),
+  /** The model people chose with /model, for jobs. */
+  model: AskRequest.shape.model,
+});
 export type Outcome = z.infer<typeof Outcome>;
 
 export type Message = {
@@ -68,6 +73,7 @@ export type Tasks = ReturnType<typeof createTasks>;
 
 export function createTasks(store: Store, approvals: Approvals) {
   let agent: { ask: Ask; model: string } | undefined;
+  let chosenModel: string | undefined;
   /** What stops each running job, by its id. */
   const running = new Map<number, AbortController>();
   /** Jobs' actions that the group hasn't been asked about yet, by message id. */
@@ -144,7 +150,8 @@ export function createTasks(store: Store, approvals: Approvals) {
   }
 
   /** Record what the bot says about a message. It may repeat itself, or mean one from before a restart. */
-  function settle({ sent, failed }: Outcome): void {
+  function settle({ sent, failed, model }: Outcome): void {
+    chosenModel = model;
     if (failed !== undefined) {
       const count = failures.get(failed)?.count ?? 0;
       failures.set(failed, { count: count + 1, retryAt: Date.now() + Math.min(RETRY_MS * 2 ** count, MAX_RETRY_MS) });
@@ -190,7 +197,7 @@ export function createTasks(store: Store, approvals: Approvals) {
         requests.delete(message); // Too late to ask, if the bot hasn't yet.
         return approved;
       };
-      const { answer, sources, notices, images } = await ask({ question: prompt, sender }, { signal: abort.signal, approve, background: true });
+      const { answer, sources, notices, images } = await ask({ question: prompt, sender, ...(chosenModel !== undefined ? { model: chosenModel } : {}) }, { signal: abort.signal, approve, background: true });
       const links = sources.length > 0 ? `\n\nSources:\n${sources.map(({ url }) => `- ${url}`).join("\n")}` : "";
       finish({ text: `✅ ${name}\n\n${answer}${links}`, markdown: true, images }, notices);
       console.log(`job ok ms=${Date.now() - started}`);
@@ -199,7 +206,7 @@ export function createTasks(store: Store, approvals: Approvals) {
       const known = error instanceof AskError;
       console.error(`job failed code=${known ? error.code : error instanceof Error ? error.name : typeof error} ms=${ms}`);
       finish(
-        { text: `⚠️ I couldn't finish ${name}\n\n${known ? formatFailure(error, model, ms) : "Something unexpected went wrong."}` },
+        { text: `⚠️ I couldn't finish ${name}\n\n${known ? formatFailure(error, chosenModel ?? model, ms) : "Something unexpected went wrong."}` },
         known ? error.notices : [],
       );
     } finally {

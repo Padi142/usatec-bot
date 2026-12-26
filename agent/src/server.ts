@@ -8,7 +8,7 @@
  *        {type: "answer", answer, sources: [{title, url}], search, model, notices, images}
  *        {type: "error", error, report, notices}  tools_unsupported, model_error, empty_answer or timeout
  *   POST /approvals/<id> {approved} -> 200 {ok: true}, or 404 when it's no longer waiting
- *   POST /outbox {sent?, failed?} -> the next message to post in a group, without a question
+ *   POST /outbox {sent?, failed?, model?} -> the next message to post in a group, without a question
  *     200 {id, group, text, markdown, images, approval?}, or 204 when nothing came up for a while.
  *     The bot calls this all the time. It says which message it posted, or couldn't, with the next
  *     call. approval is the id for /approvals when the group has to confirm text. See src/tasks.ts.

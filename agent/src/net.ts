@@ -259,6 +259,22 @@ export async function safeRequest(raw: string, options: SafeRequestOptions = {})
   }
 }
 
+/** undici's own fetch, since Node's may come from another undici version than the dispatcher. */
+async function fetchThrough(dispatcher: Agent, input: string | URL | Request, init?: RequestInit): Promise<Response> {
+  const url = input instanceof Request ? input.url : input;
+  const response = await undiciFetch(url, { ...(init as UndiciRequestInit | undefined), dispatcher });
+  // Node's Response, because the MCP client only reads errors from an instance of that class.
+  return new Response(response.body as ReadableStream<Uint8Array> | null, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: [...response.headers],
+  });
+}
+
+const patient = new Agent({ headersTimeout: 0, bodyTimeout: 0 });
+/** A fetch that waits for as long as its signal allows. Node's own gives up after 5 minutes, and a model can think for longer. */
+export const patientFetch: typeof fetch = (input, init) => fetchThrough(patient, input, init);
+
 /**
  * A fetch that only connects to addresses the policy allows, for the MCP client. Every connection is
  * checked, redirects included: names in the lookup, and IP literals and ports in the connector, since
@@ -278,15 +294,5 @@ export function publicFetch(policy: Policy = PUBLIC_ONLY): typeof fetch {
       connect(options, callback);
     },
   });
-  // undici's own fetch, since Node's may come from another undici version than the dispatcher.
-  return async (input, init) => {
-    const url = input instanceof Request ? input.url : input;
-    const response = await undiciFetch(url, { ...(init as UndiciRequestInit | undefined), dispatcher });
-    // Node's Response, because the MCP client only reads errors from an instance of that class.
-    return new Response(response.body as ReadableStream<Uint8Array> | null, {
-      status: response.status,
-      statusText: response.statusText,
-      headers: [...response.headers],
-    });
-  };
+  return (input, init) => fetchThrough(dispatcher, input, init);
 }

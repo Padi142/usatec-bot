@@ -36,6 +36,7 @@ class FakeAgent:
         self.action = action  # what it asks the group to confirm before it answers
         self.extras = {"notices": notices, "images": images}
         self.statuses = statuses  # what it says it's doing, a moment apart
+        self.falls_back_to = None  # the model it answers with instead of the one it was asked for
         self.decisions = []
         self.decided = asyncio.Event()
         self.gate: asyncio.Event | None = None  # set to make asks hang until it's set
@@ -58,7 +59,7 @@ class FakeAgent:
         if self.action is not None:
             await on_approval("approval-1", self.action)
             await self.decided.wait()
-        return AskAnswer("Python 3.15 is out.", (PY,), self.search, model, **self.extras)
+        return AskAnswer("Python 3.15 is out.", (PY,), self.search, self.falls_back_to or model, **self.extras)
 
     async def decide(self, approval_id, approved):
         self.decisions.append((approval_id, approved))
@@ -111,7 +112,7 @@ def test_format_answer_lists_sources_and_notes():
     assert format_answer(answer, None) == (
         "It's 3.15.\n\nSources:\n- https://www.python.org/downloads/\n- https://en.wikipedia.org/wiki/Python_(language)"
     )
-    assert format_answer(AskAnswer("Hi.", (), True, "glm"), "glm") == "Hi.\n\n(using glm)"
+    assert format_answer(AskAnswer("Hi.", (), True, "glm"), "using glm") == "Hi.\n\n(using glm)"
     assert format_answer(AskAnswer("Hi.", (), False, "glm"), None).endswith("(web search isn't set up, so I could only read pages)")
 
 
@@ -228,6 +229,20 @@ async def test_ask_with_a_slug_uses_that_model_and_says_so():
     reply = await send_command(bot, "/ASK GLM-5.3 what is new?", 1)
     assert bot.agent.questions == [("what is new?", "glm-5.3")]
     assert reply.endswith("(using glm-5.3)")
+
+
+async def test_model_switches_what_answers_too():
+    bot = mention_bot()
+    assert "agentic for answers, m for /tldr" in await send_command(bot, "/model", 1)
+    await send_command(bot, "/model glm-5.3", 2)
+    assert (await ask_by_mention(bot))[-1][0] == ANSWER  # no note, since it's the usual one now
+    assert (await send_command(bot, "/ask deepseek q?", 3)).endswith("(using deepseek)")
+    bot.agent.falls_back_to = "agentic"
+    assert (await send_command(bot, "/ask q", 4)).endswith("(glm-5.3 didn't work, so I used agentic)")
+    bot.agent.falls_back_to = None
+    await send_command(bot, "/model default", 5)
+    await send_command(bot, "/ask q", 6)
+    assert [model for _, model in bot.agent.questions] == ["glm-5.3", "deepseek", "glm-5.3", "agentic"]
 
 
 async def test_ask_never_picks_a_model_the_agent_would_reject():
@@ -586,10 +601,13 @@ async def test_a_slow_answer_is_a_message_of_its_own(monkeypatch):
     assert await ask_by_mention(mention_bot()) == [("💭 Thinking…", None), (ANSWER, None), ("✅ Done, see below", 10_001)]
 
 
-async def test_status_edits_stay_below_signals_limit(monkeypatch):
+async def test_a_long_status_goes_on_in_a_new_message_before_signals_edit_limit(monkeypatch):
     fast_updates(monkeypatch)
     sent = await ask_by_mention(mention_bot(statuses=[f"Step {i}" for i in range(20)]))
-    assert sum(edited is not None for _, edited in sent) == live_reply.MAX_STATUS_EDITS + 1
+    starts = [i for i, (_, edited) in enumerate(sent) if edited is None] + [len(sent)]
+    assert len(starts) > 2
+    # Every message with its edits, the answer included.
+    assert max(end - start - 1 for start, end in zip(starts, starts[1:])) <= live_reply.MAX_STATUS_EDITS + 1
     assert sent[-1][0] == ANSWER
 
 
@@ -659,3 +677,39 @@ async def test_a_plain_reply_decides_what_the_agent_may_do(text, approved):
     await send_reply(bot, text, 2, bot_quote("Should I do this?", request))
     assert bot.agent.decisions == [("approval-1", approved)]
     assert len(bot.agent.questions) == 1
+
+
+# --- stopping -------------------------------------------------------------------
+
+@pytest.mark.parametrize("target", ["question", "first status", "edited status"])
+async def test_a_cross_stops_the_bot(monkeypatch, target):
+    fast_updates(monkeypatch)
+    monkeypatch.setattr(live_reply, "MAX_EDITED_ANSWER_SECONDS", -1)  # as if it took long
+    bot = mention_bot(statuses=("🔎 Searching",))
+    bot.agent.gate = asyncio.Event()
+    bot.handle(envelope(group_data("\ufffc research cheese", ts=1, mentions=[bot_mention()])))
+    await asyncio.sleep(0.05)
+    timestamp = {"question": 1, "first status": 10_001, "edited status": 10_002}[target]
+    reaction = {"emoji": "❌", "targetSentTimestamp": timestamp}
+    bot.handle(envelope({**group_data(None), "reaction": reaction}, uuid="uuid-eve"))
+    await finish_tasks(bot)
+    # Nobody has to be told twice, so it's an edit and no new message.
+    assert [(text, kwargs.get("edit_timestamp")) for _, text, kwargs in bot.signal.sent][-1] == ("🛑 Stopped.", 10_002)
+    assert bot._working == {} and bot._pending_questions == 0
+
+
+async def test_a_cross_only_stops_what_its_on():
+    bot = mention_bot()
+    bot.agent.gate = asyncio.Event()
+    for ts in (1, 2):
+        bot.handle(envelope(group_data(f"\ufffc {ts}", ts=ts, mentions=[bot_mention()])))
+    await asyncio.sleep(0.01)
+    for target in (1, 777):
+        reaction = {"emoji": "❌", "targetSentTimestamp": target}
+        bot.handle(envelope({**group_data(None), "reaction": reaction}, uuid="uuid-eve"))
+    await asyncio.sleep(0.01)
+    bot.agent.gate.set()
+    await finish_tasks(bot)
+    texts = [text for _, text, _ in bot.signal.sent]
+    assert texts.count("🛑 Stopped.") == 1 and texts.count(ANSWER) == 1
+

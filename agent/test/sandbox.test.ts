@@ -12,6 +12,7 @@ function fakeSandbox(run: Partial<Awaited<ReturnType<Runner["runCode"]>>> = {}) 
       ran.push(`${language}: ${code}`);
       return { logs: { stdout: [], stderr: [] }, results: [], ...run };
     },
+    setTimeout: async () => undefined,
     kill: async () => killed++,
   };
   return { runner, ran, killed: () => killed };
@@ -52,7 +53,7 @@ describe("runCodeTool", () => {
       throw new Error("401: invalid api key e2b_0123456789abcdef0123456789abcdef");
     });
     const output = await runCodeTool(session).execute?.({ language: "python", code: "1" }, options);
-    expect(output).toEqual({ error: expect.stringMatching(/^The sandbox failed: /) });
+    expect(output).toEqual({ error: expect.stringMatching(/^The sandbox failed, and the next run gets a new, empty one: /) });
     expect(JSON.stringify(output)).not.toContain("0123456789abcdef0123456789abcdef");
     await expect(session.close()).resolves.toBeUndefined();
   });

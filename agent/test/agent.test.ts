@@ -6,7 +6,7 @@ import { MockLanguageModelV4 } from "ai/test";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import {
-  ANSWER_TIME_MS, AskError, askPrompt, createAsk, JOB_TIMEOUT_MS, LAST_STEP, MAX_MODEL_CALLS, MAX_STEPS, TOTAL_TIMEOUT_MS,
+  ANSWER_TIME_MS, AskError, askPrompt, createAsk, JOB_TIMEOUT_MS, LAST_STEP, MAX_MODEL_CALLS, TOTAL_TIMEOUT_MS,
 } from "../src/agent.js";
 import { createApprovals } from "../src/approvals.js";
 import { createMcpServers } from "../src/mcp/servers.js";
@@ -244,7 +244,7 @@ describe("createAsk", () => {
 
     it("still tells people and the conversation what was done when the answer fails", async () => {
       const config = withBrowser();
-      const { model } = scripted(toolCalls([{ toolName: "remember", input: { fact: "Bob likes cheese" } }, click]), answer(""));
+      const { model } = scripted(toolCalls([{ toolName: "remember", input: { fact: "Bob likes cheese" } }, click]), answer(""), answer(""), answer(""));
       await expect(createAsk(config, model)({ question: "q" }, { approve: async () => true })).rejects.toMatchObject({
         code: "empty_answer",
         notices: ["🧠 Remembered: Bob likes cheese"],
@@ -252,6 +252,22 @@ describe("createAsk", () => {
       expect(bought).toBe(1);
       expect(config.store.recentTurns()[0]?.answer).toContain("Buy cheese");
     });
+  });
+
+  it("asks again when the model ends without an answer, so the work before isn't lost", async () => {
+    const { model, prompts } = scripted(toolCalls([{ toolName: "forget", input: { id: 1 } }]), answer(""), answer("  "), answer("42."));
+    await expect(createAsk(configure(), model)({ question: "q" })).resolves.toMatchObject({ answer: "42." });
+    expect(prompts[2]?.system).toContain(LAST_STEP);
+    // Once, however often it takes, and without the empty answers.
+    expect(prompts[3]?.messages.filter(({ text }) => text.includes("ended without writing"))).toHaveLength(1);
+    expect(prompts[3]?.messages.at(-1)?.role).toBe("user");
+  });
+
+  it("falls back to the default model when the chosen one doesn't work", async () => {
+    const down = new APICallError({ message: "No tools", url: "http://llm.test", requestBodyValues: {}, statusCode: 400, isRetryable: false });
+    const working = scripted(answer("Hi."), answer("Hi."));
+    const ask = createAsk(configure(), (slug) => (slug === "agentic" ? working.model() : failing(down)()));
+    await expect(ask({ question: "q", model: "glm" })).resolves.toMatchObject({ answer: "Hi.", model: "agentic" });
   });
 
   it("reports a model that rejects tools", async () => {
@@ -319,8 +335,8 @@ describe("createAsk", () => {
 
     it("on the last step", async () => {
       const { model, calls } = toolHappy();
-      await expect(createAsk(configure(), () => model)({ question: "q" })).resolves.toMatchObject({ answer: "Here's what I found." });
-      expect(calls).toHaveLength(MAX_STEPS);
+      await expect(createAsk({ ...configure(), maxSteps: 5 }, () => model)({ question: "q" })).resolves.toMatchObject({ answer: "Here's what I found." });
+      expect(calls).toHaveLength(5);
       expect(calls.at(-1)).toEqual({ tools: 0, system: expect.stringContaining(LAST_STEP) });
       expect(calls[0]?.system).not.toContain(LAST_STEP);
     });
@@ -330,10 +346,11 @@ describe("createAsk", () => {
       [true, JOB_TIMEOUT_MS],
     ])("when time is running out (background: %s)", async (background, timeout) => {
       vi.useFakeTimers({ toFake: ["Date"] });
-      // Each model call takes a minute.
-      const { model, calls } = toolHappy(() => vi.setSystemTime(Date.now() + 60_000));
+      // As long as a very slow model call.
+      const CALL_MS = 45 * 60_000;
+      const { model, calls } = toolHappy(() => vi.setSystemTime(Date.now() + CALL_MS));
       await createAsk(configure(), () => model)({ question: "q" }, { background });
-      const lastWithTools = Math.ceil((timeout - ANSWER_TIME_MS) / 60_000);
+      const lastWithTools = Math.ceil((timeout - ANSWER_TIME_MS) / CALL_MS);
       expect(calls.map((c) => c.tools > 0)).toEqual([...Array<boolean>(lastWithTools).fill(true), false]);
     });
   });

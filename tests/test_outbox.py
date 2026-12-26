@@ -25,6 +25,7 @@ class Outbox(FakeAgent):
         self.done = asyncio.Event()
 
     async def next_message(self, **outcome):
+        assert outcome.pop("model") == "agentic"
         self.outcomes.append(outcome)
         if not self.replies:
             self.done.set()

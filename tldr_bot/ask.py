@@ -22,8 +22,8 @@ ASK_RE = re.compile(r"^\s*/(?:ask|prompt)(?:\s+(.*?))?\s*$", re.IGNORECASE | re.
 
 # The model slugs the agent accepts (agent/src/agent.ts), so a stranger one is never picked.
 MODEL_SLUG_RE = re.compile(r"[A-Za-z0-9._:/-]{1,100}")
-# The agent gives up after 600 s; this leaves it time to say so.
-ASK_TIMEOUT = 610.0
+# The agent gives up after 8 hours; this leaves it time to say so.
+ASK_TIMEOUT = 28830.0
 MAX_SOURCES = 5
 # How long the agent may hold a request for its next message. It answers after 25 s at the latest.
 OUTBOX_TIMEOUT = 40.0
@@ -188,12 +188,13 @@ class AgentClient:
         return resp.status_code == 200
 
 
-    async def next_message(self, *, sent: str | None = None, failed: str | None = None) -> OutboxMessage | None:
+    async def next_message(self, *, model: str | None = None, sent: str | None = None, failed: str | None = None) -> OutboxMessage | None:
         """Wait for the next message to post, or None when there's none for now. Raises AgentError.
 
         sent or failed is the id of the last one, which the agent keeps until it hears that it was posted.
+        model is the one for background jobs, None for the agent's default.
         """
-        outcome = {name: value for name, value in (("sent", sent), ("failed", failed)) if value is not None}
+        outcome = {name: value for name, value in (("sent", sent), ("failed", failed), ("model", model)) if value is not None}
         try:
             resp = await self._http.post("/outbox", json=outcome, timeout=OUTBOX_TIMEOUT)
         except httpx.HTTPError as e:
@@ -253,14 +254,14 @@ def _report(report: object) -> str | None:
     return report if len(report) <= MAX_REPORT_CHARS else report[:MAX_REPORT_CHARS] + "…"
 
 
-def format_answer(answer: AskAnswer, model_note: str | None) -> str:
+def format_answer(answer: AskAnswer, model_note: str | None = None) -> str:
     """The reply: the answer, its sources as a short list of URLs, and notes about how it was made."""
     parts = [answer.answer]
     if answer.sources:
         parts.append("Sources:\n" + "\n".join(f"- {s.url}" for s in answer.sources[:MAX_SOURCES]))
     notes = []
     if model_note is not None:
-        notes.append(f"using {model_note}")
+        notes.append(model_note)
     if not answer.search:
         notes.append("web search isn't set up, so I could only read pages")
     if notes:

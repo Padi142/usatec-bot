@@ -1,9 +1,10 @@
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
-import { APICallError, isStepCount, RetryError, ToolLoopAgent, type LanguageModel } from "ai";
+import { APICallError, isStepCount, RetryError, ToolLoopAgent, type LanguageModel, type ModelMessage } from "ai";
 import { z } from "zod";
-import type { Policy } from "./net.js";
+import { patientFetch, type Policy } from "./net.js";
 import { BrowserSession, browserTools } from "./browser/tools.js";
 import { createQueue } from "./queue.js";
+import { fitMessages } from "./context.js";
 import { describeKeys, keyTools, keyValues } from "./keys.js";
 import type { McpServers } from "./mcp/servers.js";
 import { PASTED_ANSWER } from "./mcp/sign_in.js";
@@ -19,17 +20,19 @@ import { toolOutputError, Trace } from "./trace.js";
 import { formatTime } from "./when.js";
 
 /** Model calls per question. Code work takes many, so the time limit is usually what ends it. */
-export const MAX_STEPS = 50;
-export const TOTAL_TIMEOUT_MS = 600_000;
+export const MAX_STEPS = 1_000;
+export const TOTAL_TIMEOUT_MS = 28_800_000;
 /** The same for a background job. */
-export const JOB_TIMEOUT_MS = 900_000;
+export const JOB_TIMEOUT_MS = 28_800_000;
 /**
  * Model calls at the same time, for all questions and jobs. The API key allows 4, and one is left for reactions
  * and /tldr. Each call is short, so more questions than this still move along side by side.
  */
 export const MAX_MODEL_CALLS = 3;
 /** With this little time left, the next model call gets no tools and has to answer. */
-export const ANSWER_TIME_MS = 90_000;
+export const ANSWER_TIME_MS = 180_000;
+/** How often the model is asked again when it ends without writing an answer. */
+const ANSWER_RETRIES = 2;
 export const MAX_QUESTION_CHARS = 32_000;
 /** Per field of a quote. The bot sends at most 2000 characters, and JavaScript counts an emoji as two. */
 export const MAX_QUOTE_CHARS = 4_000;
@@ -118,6 +121,8 @@ export type AgentConfig = {
   tasks?: Tasks;
   /** Where the browser container listens. Without it, the agent has no browser. */
   browserURL: string | undefined;
+  /** Replaces MAX_STEPS in tests. */
+  maxSteps?: number;
   /** Where fetch may connect. Tests loosen it to reach a local server; by default only public addresses. */
   fetchPolicy?: Policy;
 };
@@ -178,6 +183,9 @@ export function askPrompt({ question, sender, picture, quote }: AskRequest, now 
     ...(picture ? [withoutTags(pictureNote(picture))] : []),
   ].join("\n");
 }
+
+const NO_ANSWER =
+  "You ended without writing anything, so nobody got an answer. Write it now, as plain text and without tools, from what you found so far. If something is missing, say what.";
 
 export const LAST_STEP =
   "You can't call tools any more. Write your answer now from what you found so far, and say what you couldn't finish.";
@@ -253,17 +261,17 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
     baseURL: config.baseURL,
     apiKey: config.apiKey,
     // Answers aren't streamed, so this lasts until the model is done.
-    fetch: (input, init) => inTurn(() => fetch(input, init)),
+    fetch: (input, init) => inTurn(() => patientFetch(input, init)),
   });
   const languageModel = model ?? ((slug: string) => provider.chatModel(slug));
   const search = config.exaApiKey !== undefined;
 
-  const { store, mcp, browserURL, tasks } = config;
+  const { store, mcp, browserURL, tasks, maxSteps = MAX_STEPS } = config;
 
   return async (request, { signal, approve = async () => false, onStatus = () => undefined, background = false } = {}) => {
     const { question, quote, group, sender = "Someone", model: slug } = request;
     const timeoutMs = background ? JOB_TIMEOUT_MS : TOTAL_TIMEOUT_MS;
-    const modelId = slug ?? config.defaultModel;
+    let modelId = slug ?? config.defaultModel;
     const log = new SourceLog();
     // A job's question was written by the model, so nothing in it counts as a person's words.
     const words = background ? "" : [question, quote?.raw ?? ""].join("\n");
@@ -305,17 +313,19 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
       { role: "user" as const, content: `[${withoutTags(turn.sender)}]\n${turn.question}` },
       { role: "assistant" as const, content: turn.answer },
     ]);
-    const agent = new ToolLoopAgent({
+    const agentFor = (answerOnly: boolean) => new ToolLoopAgent({
       model: languageModel(modelId),
       instructions: system,
       tools,
-      stopWhen: isStepCount(MAX_STEPS),
+      stopWhen: isStepCount(maxSteps),
       // The last step, or the first one with little time left, gets no tools and is told to
       // answer, so the loop ends with an answer instead of a tool call or a timeout.
-      prepareStep: ({ stepNumber }) =>
-        stepNumber >= MAX_STEPS - 1 || trace.elapsed() >= timeoutMs - ANSWER_TIME_MS
+      prepareStep: ({ stepNumber, messages: soFar }) => ({
+        messages: fitMessages(soFar),
+        ...(        answerOnly || stepNumber >= maxSteps - 1 || trace.elapsed() >= timeoutMs - ANSWER_TIME_MS
           ? { activeTools: [], instructions: `${system}\n\n${LAST_STEP}` }
-          : {},
+          : {}),
+      }),
       maxRetries: 1,
       onLanguageModelCallStart: () => trace.start({ kind: "model" }),
       onLanguageModelCallEnd: ({ finishReason, usage, performance }) =>
@@ -329,12 +339,32 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
         trace.toolEnd(toolCall.toolName, toolExecutionMs, toolOutputError(toolOutput)),
     });
     const timeout = AbortSignal.timeout(timeoutMs);
+    const abortSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    // A tool that's running can't always be stopped, but nothing it works in stays open after ❌ or a timeout.
+    abortSignal.addEventListener("abort", () => {
+      void sandbox?.close();
+      void browser?.close();
+    }, { once: true });
+    const messages: ModelMessage[] = [...history, { role: "user", content: askPrompt(request) }];
+    const generate = () => agentFor(false).generate({ messages, abortSignal });
     try {
-      const result = await agent.generate({
-        messages: [...history, { role: "user", content: askPrompt(request) }],
-        abortSignal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      let result = await generate().catch((err: unknown) => {
+        // The chosen model is down, or can't use tools. The default one can still answer, as long as nothing was done yet.
+        const isModelsFault = APICallError.isInstance(unwrap(err).cause) && trace.toolNames().length === 0;
+        if (!isModelsFault || modelId === config.defaultModel || abortSignal.aborted) throw err;
+        modelId = config.defaultModel;
+        return generate();
       });
-      const { answer, sources } = splitSources(hideAll(result.text, run.secrets), log);
+      let { answer, sources } = splitSources(hideAll(result.text, run.secrets), log);
+      // Some models only think at the end, above all once their tools are gone. The work before that mustn't be lost.
+      for (let retry = 0; answer === "" && retry < ANSWER_RETRIES; retry++) {
+        messages.push(...result.responseMessages);
+        // The empty answer itself, which not every provider takes back.
+        while (messages.at(-1)?.role === "assistant") messages.pop();
+        if (messages.at(-1)?.role === "tool" || retry === 0) messages.push({ role: "user", content: NO_ANSWER });
+        result = await agentFor(true).generate({ messages, abortSignal });
+        ({ answer, sources } = splitSources(hideAll(result.text, run.secrets), log));
+      }
       if (answer === "") {
         // Only lengths: the text could quote the question.
         const wrote = `${result.text.trim().length} characters of text and ${result.reasoningText?.length ?? 0} of reasoning`;

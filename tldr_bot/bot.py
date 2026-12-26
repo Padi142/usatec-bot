@@ -108,6 +108,8 @@ BOT_NAME = "Ušatec"
 APPROVE_EMOJI = "👍"
 THINKING_STATUS = "💭 Thinking…"
 DECLINE_EMOJI = "👎"
+# Reactions that stop the bot from working on a message.
+STOP_EMOJIS = ("❌", "✖", "🛑", "⛔")
 # Replies to a confirmation request that mean the same as those reactions.
 APPROVE_WORDS = frozenset({"yes", "yep", "yeah", "sure", "ok", "okay", "ano", "jo", "jj", "jasně", "jasne", APPROVE_EMOJI})
 DECLINE_WORDS = frozenset({"no", "nope", "stop", "ne", "nn", DECLINE_EMOJI})
@@ -477,6 +479,9 @@ class TldrBot:
         self.agent = agent
         self.own_uuid = own_uuid
         self._pending_questions = 0
+        # (group id, timestamp) of a message being answered and every version of the bot's status, to the
+        # work on it, so that a ❌ on any of them can stop it.
+        self._working: dict[tuple[str, int], asyncio.Task[None]] = {}
         # (group id, timestamp) of messages asking to confirm something, to the agent's approval id.
         self._approvals: dict[tuple[str, int], str] = {}
         # Confirmation requests being sent, and 👍/👎 reactions that came in meanwhile. Someone can react
@@ -1289,8 +1294,19 @@ class TldrBot:
 
     @property
     def current_model(self) -> str:
-        """The model /model chose, or the configured one."""
+        """The model for summaries: the one /model chose, or the configured one."""
         return self.store.setting(MODEL_SETTING) or self.cfg.llm_model
+
+    @property
+    def agent_model(self) -> str:
+        """The model for answers and background jobs: the one /model chose, or the configured one."""
+        chosen = self.store.setting(MODEL_SETTING)
+        return chosen if chosen and ask.MODEL_SLUG_RE.fullmatch(chosen) else self.cfg.ask_model
+
+    def _describe_model(self) -> str:
+        if chosen := self.store.setting(MODEL_SETTING):
+            return chosen
+        return f"{self.cfg.ask_model} for answers, {self.cfg.llm_model} for /tldr"
 
     async def run_model(self, msg: GroupMessage, command: ModelCommand) -> None:
         try:
@@ -1301,22 +1317,22 @@ class TldrBot:
     async def _run_model(self, msg: GroupMessage, command: ModelCommand) -> None:
         if command.slug is not None and command.slug.lower() == "default":
             self.store.set_setting(MODEL_SETTING, None)
-            await self.reply(msg, f"Model reset to the default: {self.cfg.llm_model}")
+            await self.reply(msg, f"Model reset to the default: {self._describe_model()}")
             return
 
         try:
             models = await self.llm.available_models()
         except LLMError as e:
             log.error("Model list failed: %s", e)
-            await self.reply(msg, f"Current model: {self.current_model}\nI couldn't fetch the model list right now.")
+            await self.reply(msg, f"Current model: {self._describe_model()}\nI couldn't fetch the model list right now.")
             return
 
         if command.slug is None:
             await self.reply(
                 msg,
-                f"Current model: {self.current_model}\n\n{format_models(models, self.current_model)}\n\n"
+                f"Current model: {self._describe_model()}\n\n{format_models(models, self.agent_model)}\n\n"
                 "/model <slug> changes it, /model default resets it.\n"
-                "/tldr <slug> uses a model for one summary.",
+                "/ask <slug> <question> and /tldr <slug> use a model just once.",
             )
             return
 
@@ -1325,7 +1341,7 @@ class TldrBot:
             await self.reply(msg, f"I don't know the model {command.slug}. /model lists the available ones.")
             return
         self.store.set_setting(MODEL_SETTING, model.slug)
-        warning = "\nIt's down right now, so summaries may fail." if model.online is False else ""
+        warning = "\nIt's down right now. Until it's back, I answer with the default one, and summaries may fail." if model.online is False else ""
         await self.reply(msg, f"Model changed to {model.slug}{warning}")
 
     async def run_tldr(self, msg: GroupMessage, command: TldrCommand) -> None:
@@ -1430,25 +1446,43 @@ class TldrBot:
             return
         self._pending_questions += 1
         live = self._live_reply(msg)
-        model = self.cfg.ask_model
+        work = asyncio.create_task(self._work_on(msg, asked, question, live))
+        self._working[(msg.group_id, msg.timestamp)] = work
+        live.on_sent = lambda timestamp: self._working.__setitem__((msg.group_id, timestamp), work)
         try:
             async with asyncio.timeout(ask.ASK_TIMEOUT):
-                await live.start(THINKING_STATUS)
-                if asked is not None:
-                    # Only after a command: "@Ušatec deepseek is down?" is about the model, not for it.
-                    slug, question = await self._split_model(question)
-                    model = slug or model
-                picture = await self._picture_description(msg)
-                if picture is not None:
-                    self._question_pictures[(msg.group_id, msg.sender_id, msg.timestamp)] = picture
-                    while len(self._question_pictures) > MAX_QUESTION_PICTURES:
-                        del self._question_pictures[next(iter(self._question_pictures))]
-                await self._answer_question(msg, question, model, live, picture)
+                await asyncio.wait({work})
+            if work.cancelled():
+                await live.finish("🛑 Stopped.", lambda: self.reply(msg, "🛑 Stopped."), quiet=True)
+            else:
+                work.result()  # raises what went wrong
         except TimeoutError:
             log.error("Answering a message took over %ss", ask.ASK_TIMEOUT)
-            await self._finish(msg, live, _ask_error_reply(TimeoutError(), model))
+            work.cancel()
+            await asyncio.wait({work})
+            await self._finish(msg, live, _ask_error_reply(TimeoutError(), self.agent_model))
         finally:
+            work.cancel()  # when the bot itself stops
+            self._cant_stop(work)
             self._pending_questions -= 1
+
+    async def _work_on(self, msg: GroupMessage, asked: str | None, question: str, live: LiveReply) -> None:
+        model = self.agent_model
+        await live.start(THINKING_STATUS)
+        if asked is not None:
+            # Only after a command: "@Ušatec deepseek is down?" is about the model, not for it.
+            slug, question = await self._split_model(question)
+            model = slug or model
+        picture = await self._picture_description(msg)
+        if picture is not None:
+            self._question_pictures[(msg.group_id, msg.sender_id, msg.timestamp)] = picture
+            while len(self._question_pictures) > MAX_QUESTION_PICTURES:
+                del self._question_pictures[next(iter(self._question_pictures))]
+        await self._answer_question(msg, question, model, live, picture, is_choice=model != self.agent_model)
+
+    def _cant_stop(self, work: asyncio.Task | None) -> None:
+        """Forget the messages that stop this work, because it's done or already sending its answer."""
+        self._working = {key: task for key, task in self._working.items() if task is not work}
 
     def _live_reply(self, msg: GroupMessage) -> LiveReply:
         # With Markdown, because the last edit is usually an answer. Status texts have none.
@@ -1500,7 +1534,7 @@ class TldrBot:
             while not self.signal.connected:
                 await asyncio.sleep(1)
             try:
-                message = await self.agent.next_message(**outcome)
+                message = await self.agent.next_message(model=self.agent_model, **outcome)
             except AgentError as e:
                 log.warning("Asking the agent for messages failed, trying again in %ss: %s", delay, e)
                 await asyncio.sleep(delay)
@@ -1538,9 +1572,14 @@ class TldrBot:
         return True
 
     def _handle_reaction(self, reaction: GroupReaction) -> None:
-        """Pass a 👍 or 👎 on a confirmation request on to the agent. The first one counts."""
+        """Stop work on a ❌, or pass a 👍 or 👎 on a confirmation request on to the agent. The first one counts."""
+        stops = reaction.emoji.startswith(STOP_EMOJIS)
+        if stops and (work := self._working.get((reaction.group_id, reaction.target_timestamp))) is not None:
+            log.info("%s stopped the bot", reaction.sender_id)
+            work.cancel()
+            return
         approved = reaction.emoji.startswith(APPROVE_EMOJI)
-        if not approved and not reaction.emoji.startswith(DECLINE_EMOJI):
+        if not approved and not stops and not reaction.emoji.startswith(DECLINE_EMOJI):
             return
         target = (reaction.group_id, reaction.target_timestamp)
         approval_id = self._approvals.pop(target, None)
@@ -1591,9 +1630,9 @@ class TldrBot:
 
     async def _answer_question(
         self, msg: GroupMessage, question: str, model: str, live: LiveReply, picture: str | None = None,
+        *, is_choice: bool = False,  # picked for just this question
     ) -> None:
         assert self.agent is not None
-        await live.start(THINKING_STATUS)
         asked: list[str] = []
 
         async def on_approval(approval_id: str, action: str) -> None:
@@ -1615,9 +1654,12 @@ class TldrBot:
             await self._send_notices(msg, e.notices)
             return
         finally:
+            # From here on, stopping would only cut the answer off halfway.
+            self._cant_stop(asyncio.current_task())
             await self.signal.set_typing(msg.group_id, False)
             self._approvals = {k: v for k, v in self._approvals.items() if v not in asked}
-        note = None if model == self.cfg.ask_model else model
+        # The agent falls back to its default when a model is down or can't use tools.
+        note = f"{model} didn't work, so I used {answer.model}" if answer.model != model else f"using {model}" if is_choice else None
         images = [("image/jpeg", image) for image in answer.images]
         await self._finish(msg, live, format_answer(answer, note), images or None)
         await self._send_notices(msg, answer.notices)

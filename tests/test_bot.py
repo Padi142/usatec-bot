@@ -994,7 +994,7 @@ async def test_model_command_changes_default_and_tldr_can_override():
     bot.handle(envelope(group_data("hello", ts=1)))
 
     listing = await send_command(bot, "/model", 2)
-    assert listing.startswith("Current model: m\n")
+    assert listing.startswith("Current model: agentic for answers, m for /tldr\n")
     assert "🟢 glm-5.3" in listing and "🔴 kimi-k3" in listing
 
     assert "don't know" in await send_command(bot, "/model nope", 3)

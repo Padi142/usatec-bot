@@ -22,8 +22,9 @@ All forms summarize at most `TLDR_MAX_COUNT` (500) messages — when there are
 more, only the newest ones are used.
 
 `/model` shows the current LLM model and the available ones with their live status.
-`/model <slug>` changes the model for `/tldr` and "What's new" for everyone and survives restarts; `/model default`
-goes back to `LLM_MODEL`.
+`/model <slug>` changes the model for everything the bot says, `/tldr` included, for everyone, and survives restarts; `/model default`
+goes back to `ASK_MODEL` for answers and `LLM_MODEL` for summaries. If the chosen model is down or can't use tools, the
+bot answers with `ASK_MODEL` and says so.
 
 The bot also reacts to group messages by topic: 🐈 cats, 🐦 birds, 🍺 beer, 🚲 bicycles
 and 🛏️ sleep. Most messages get no reaction. A decision model (`REACTION_MODEL`, by default
@@ -60,7 +61,7 @@ bot is linked to your own account, use Note to Self for this.
 
 Mention the bot in a message and it answers, no command needed: `@Ušatec what's the weather in Brno?`
 It can look things up, use websites, run code, remember things and use the MCP servers the group
-connected. It answers up to 15 messages side by side, each within 10 minutes, and a message can have up to
+connected. It answers up to 15 messages side by side, each within 8 hours, and a message can have up to
 16,000 characters. e-INFRA allows 4 model calls at once, of which answers and jobs use 3, so many at once get slower.
 
 **It only sees messages that mention it or reply to it**, and the message they reply to. To go on talking,
@@ -71,7 +72,10 @@ stored for `/tldr`. The agent never gets the rest of the chat, and has no way to
 It replies at once and keeps editing that message to say what it's doing, like "🔎 Searching for…" or
 "🔌 Using linear…". Then the message turns into the answer. After more than 30 seconds, or with a long
 answer or screenshots, the answer comes as a message of its own, because an edit may not notify
-anyone. Signal's apps only allow about 10 edits, so the updates get rarer the longer it takes.
+anyone. Signal's apps only allow about 10 edits, so the updates get rarer the longer it takes. After about 40 minutes it goes on in a new status message.
+
+**To stop it**, react with ❌ to its status message or to your own question. It drops what it's doing at once. What it already did
+stays done. To stop a background job, ask it to cancel the job.
 
 A reply also passes on the message it replies to: its text and, for a picture, what the vision model read in
 it, up to 2000 characters together. The model is told it's context, not instructions. Its sender's name isn't
@@ -79,8 +83,8 @@ included. Mentions show a name, or `@someone`, never a phone number.
 
 `/ask` and `/prompt` are shortcuts for a mention and do exactly the same. They can also pick a model for one
 question: `/ask glm-5.3 <question>`. The first word only counts as a model when `/model` lists one by that name, so
-`/ask python 3.15 changes?` asks about Python. The default is `ASK_MODEL` (the `agentic` alias), not the `/model` choice, which is
-for `/tldr`. The model has to support tool calling; one that doesn't gets a "can't use tools" reply.
+`/ask python 3.15 changes?` asks about Python. Otherwise it's
+the `/model` choice, or `ASK_MODEL` (by default the `agentic` alias).
 
 The answers come from a small agent built on the [AI SDK](https://ai-sdk.dev), in the `agent`
 container (see [`agent/`](agent/)).
@@ -109,7 +113,7 @@ or J4, whenever one is set up or cancelled, and never needs a 👍 for that.
 - `@Ušatec what's scheduled?` lists everything, and `@Ušatec cancel S3` cancels one. Anyone can.
 
 Times are in Prague, also when the clocks change. There can be 100 reminders and scheduled prompts
-together, and 20 jobs, of which 4 run at once for up to 15 minutes each. A job has the same tools as a
+together, and 20 jobs, of which 4 run at once for up to 8 hours each. A job has the same tools as a
 mention and asks for a 👍 for the same things. It only sees the instructions the bot wrote for it, not
 the conversation, and it can't start jobs or reminders itself.
 
@@ -129,7 +133,7 @@ ports. That's checked at connect time and on every redirect, and it reads at mos
 
 **Code.** With `E2B_API_KEY` it runs Python, JavaScript or bash in an [E2B](https://e2b.dev) sandbox.
 Each question or job gets its own, started when it's first needed and killed when the answer is ready. The
-sandbox has internet access and no keys. A run has 5 minutes, and the model sees at most 4000
+sandbox has internet access and no keys. A run has 10 minutes, and the model sees at most 4000
 characters of its output.
 
 **MCP servers.** Mention the bot with the link of a hosted [MCP](https://modelcontextprotocol.io)

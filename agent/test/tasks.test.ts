@@ -171,6 +171,13 @@ describe("jobs", () => {
     expect(bot.runs).toHaveLength(PARALLEL_JOBS + 1);
   });
 
+  it("use the model people chose", async () => {
+    const bot = boot(path);
+    bot.tasks.settle({ model: "glm-5.3" });
+    await bot.job("first");
+    expect(bot.runs[0]?.request.model).toBe("glm-5.3");
+  });
+
   it("that fail say why, and what they did before", async () => {
     const bot = boot(path);
     await bot.job("first");

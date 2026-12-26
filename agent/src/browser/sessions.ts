@@ -8,8 +8,8 @@ export const LIMITS = {
   pagesPerSession: 4,
   bytesPerSession: 150 * 1024 * 1024,
   /** Longer than people have to confirm something. */
-  idleMs: 5 * 60_000,
-  lifetimeMs: 15 * 60_000,
+  idleMs: 15 * 60_000,
+  lifetimeMs: 485 * 60_000,
   /** For everything one action does. */
   operationMs: 45_000,
   launchMs: 20_000,
