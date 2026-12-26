@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from . import ask
-from .ask import AgentClient, AgentError, AskCommand, format_answer, parse_ask_command, split_model
+from .ask import AgentClient, AgentError, AskCommand, OutboxMessage, format_answer, parse_ask_command, split_model
 from .cats import GRID_LAYOUTS, CatClient, CatError, CatGenClient
 from .commands import normalize_command
 from .config import Config
@@ -142,6 +142,10 @@ SHABBAT_SETTING = "announced_shabbat"
 SHABBAT_MAX_SLEEP = 600.0
 # How long it waits after an unexpected error, so a lasting one can't make it spin.
 SHABBAT_RETRY_DELAY = 60.0
+
+# The wait before asking the agent for messages again when it can't be reached. It doubles up to the maximum.
+OUTBOX_RETRY_DELAY = 1.0
+OUTBOX_MAX_RETRY_DELAY = 30.0
 
 # The API key allows 4 parallel requests and summaries need them, so reactions run
 # one at a time. Past this many waiting, for example during an outage, new messages
@@ -514,6 +518,8 @@ class TldrBot:
         self._spawn(self.announce_updates())
         self._spawn(self.announce_shabbat())
         self._spawn(self.convert_webp_stickers())
+        if self.agent is not None:
+            self._spawn(self.deliver_outbox())
         async for payload in self.signal.events():
             try:
                 self.handle(payload)
@@ -759,17 +765,21 @@ class TldrBot:
         )
         if timestamp is None:
             return None
-        self._own_messages[(to.group_id, timestamp)] = None
-        while len(self._own_messages) > MAX_OWN_MESSAGES:
-            del self._own_messages[next(iter(self._own_messages))]
-        image = next((data for content_type, data in attachments or [] if content_type.startswith("image/")), None)
-        if image is not None:
-            self._own_images[(to.group_id, timestamp)] = image
-            while len(self._own_images) > MAX_OWN_IMAGES:
-                del self._own_images[next(iter(self._own_images))]
+        self._remember_sent(to.group_id, timestamp, attachments or [])
         if sticker is not None:
             self.store.add_sticker_message(to.group_id, timestamp, sticker.pack_id, sticker.sticker_id)
         return timestamp
+
+    def _remember_sent(self, group_id: str, timestamp: int, attachments: list[tuple[str, bytes]]) -> None:
+        """Keep a sent message's id, and its first picture for /sticker."""
+        self._own_messages[(group_id, timestamp)] = None
+        while len(self._own_messages) > MAX_OWN_MESSAGES:
+            del self._own_messages[next(iter(self._own_messages))]
+        image = next((data for content_type, data in attachments if content_type.startswith("image/")), None)
+        if image is not None:
+            self._own_images[(group_id, timestamp)] = image
+            while len(self._own_images) > MAX_OWN_IMAGES:
+                del self._own_images[next(iter(self._own_images))]
 
     async def run_macka(self, msg: GroupMessage) -> None:
         try:
@@ -1460,26 +1470,79 @@ class TldrBot:
         )
 
     async def _request_approval(self, msg: GroupMessage, approval_id: str, action: str) -> None:
-        """Ask the group to confirm what the agent wants to do. Anyone's reaction decides."""
-        assert self.agent is not None
+        if not await self._ask_group(msg.group_id, approval_id, action, lambda text: self.reply(msg, text)):
+            await self._decide(approval_id, False)  # nobody can react to it
+
+    async def _ask_group(
+        self, group_id: str, approval_id: str, action: str, send: Callable[[str], Awaitable[int | None]],
+    ) -> bool:
+        """Ask the group to confirm what the agent wants to do. Anyone's reaction decides. False when it couldn't be sent."""
         timestamp = None
         self._sending_approvals += 1
         try:
-            timestamp = await self.reply(
-                msg, f"Should I do this? React with {APPROVE_EMOJI} or {DECLINE_EMOJI} within 3 minutes.\n\n{action}",
+            timestamp = await send(
+                f"Should I do this? React with {APPROVE_EMOJI} or {DECLINE_EMOJI} within 3 minutes.\n\n{action}",
             )
         except httpx.HTTPError as e:
             log.error("Asking for a confirmation failed: %s", e)
         finally:
             self._sending_approvals -= 1
-            early = self._early_reactions.get((msg.group_id, timestamp)) if timestamp is not None else None
+            early = self._early_reactions.get((group_id, timestamp)) if timestamp is not None else None
             if not self._sending_approvals:
                 self._early_reactions.clear()
-        if timestamp is None or early is not None:
-            # Without a timestamp, nobody can react to it.
-            await self._decide(approval_id, early is True)
-            return
-        self._approvals[(msg.group_id, timestamp)] = approval_id
+        if timestamp is None:
+            return False
+        if early is not None:
+            await self._decide(approval_id, early)
+        else:
+            self._approvals[(group_id, timestamp)] = approval_id
+        return True
+
+    async def deliver_outbox(self) -> None:
+        """Post what the agent has to say by itself, like reminders and job results, until cancelled. Never raises."""
+        assert self.agent is not None
+        outcome: dict[str, str] = {}  # what became of the last message, until the agent knows
+        delay = OUTBOX_RETRY_DELAY
+        while True:
+            while not self.signal.connected:
+                await asyncio.sleep(1)
+            try:
+                message = await self.agent.next_message(**outcome)
+            except AgentError as e:
+                log.warning("Asking the agent for messages failed, trying again in %ss: %s", delay, e)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, OUTBOX_MAX_RETRY_DELAY)
+                continue
+            outcome, delay = {}, OUTBOX_RETRY_DELAY
+            if message is None:
+                continue
+            try:
+                posted = await self._post_message(message)
+            except Exception:
+                log.exception("Posting the agent's message %s failed", message.id)
+                posted = False
+            # Stopping before the agent hears this makes it post the message again, and so does a send
+            # that times out after Signal took it. Twice is better than never.
+            outcome = {"sent" if posted else "failed": message.id}
+
+    async def _post_message(self, message: OutboxMessage) -> bool:
+        """Post a message from the agent's outbox. False when it should be tried again later."""
+        group_id = message.group_id
+        if self.cfg.allowed_groups and group_id not in self.cfg.allowed_groups:
+            log.warning("Dropping the agent's message %s for non-allowed group %s", message.id, group_id)
+            return True
+        if message.approval_id is not None:
+            return await self._ask_group(
+                group_id, message.approval_id, message.text, lambda text: self.signal.send_group(group_id, text),
+            )
+        images = [("image/jpeg", image) for image in message.images]
+        timestamp = await self.signal.send_group(
+            group_id, message.text, attachments=images or None, markdown=message.markdown,
+        )
+        # Signal took it, or this would have raised. So it counts as posted even without a timestamp.
+        if timestamp is not None:
+            self._remember_sent(group_id, timestamp, images)
+        return True
 
     def _handle_reaction(self, reaction: GroupReaction) -> None:
         """Pass a 👍 or 👎 on a confirmation request on to the agent. The first one counts."""
@@ -1608,7 +1671,7 @@ class TldrBot:
         await self.signal.set_typing(msg.group_id, True)
         try:
             answer = await self.agent.ask(
-                question, model, context=self._reply_context(msg), sender=public_name(msg.sender_name),
+                question, model, context=self._reply_context(msg), group_id=msg.group_id, sender=public_name(msg.sender_name),
                 picture=picture, on_approval=on_approval, on_status=live.show,
             )
         except AgentError as e:

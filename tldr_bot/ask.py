@@ -27,6 +27,8 @@ MAX_PARALLEL_ASKS = 1
 # The agent gives up after 600 s; this leaves it time to say so.
 ASK_TIMEOUT = 610.0
 MAX_SOURCES = 5
+# How long the agent may hold a request for its next message. It answers after 25 s at the latest.
+OUTBOX_TIMEOUT = 40.0
 # The longest message to the bot that the agent gets. Longer than a /ask, so keys and sign-in addresses fit.
 MAX_MENTION_CHARS = 4000
 # Mentions waiting for their turn, the one being answered included.
@@ -78,6 +80,17 @@ class AskAnswer:
     images: tuple[bytes, ...] = ()
 
 
+@dataclass(frozen=True)
+class OutboxMessage:
+    """Something the agent wants to post without being asked: a reminder, a job's result or its request to confirm something."""
+    id: str
+    group_id: str
+    text: str
+    markdown: bool
+    images: tuple[bytes, ...] = ()  # JPEG
+    approval_id: str | None = None  # set when the group has to confirm what text says
+
+
 # Called with an approval's id and what the agent wants to do, for the group to confirm.
 OnApproval = Callable[[str, str], Awaitable[None]]
 
@@ -119,6 +132,7 @@ class AgentClient:
         model: str,
         context: ReplyContext | None = None,
         *,
+        group_id: str | None = None,
         sender: str | None = None,
         picture: str | None = None,
         on_approval: OnApproval | None = None,
@@ -126,10 +140,13 @@ class AgentClient:
     ) -> AskAnswer:
         """The agent's answer. Raises AgentError.
 
+        group_id is where later messages about it go, like reminders. The model never sees it.
         context is the chat message the question replies to, and picture describes the question's own
         pictures. The agent waits at an approval until decide() is called with its id, or gives up on it.
         """
         body: dict[str, object] = {"question": question, "model": model}
+        if group_id:
+            body["group"] = group_id
         if sender:
             body["sender"] = sender[:200]
         if picture:
@@ -168,6 +185,30 @@ class AgentClient:
         except httpx.HTTPError as e:
             raise AgentError("unavailable", type(e).__name__) from e
         return resp.status_code == 200
+
+
+    async def next_message(self, *, sent: str | None = None, failed: str | None = None) -> OutboxMessage | None:
+        """Wait for the next message to post, or None when there's none for now. Raises AgentError.
+
+        sent or failed is the id of the last one, which the agent keeps until it hears that it was posted.
+        """
+        outcome = {name: value for name, value in (("sent", sent), ("failed", failed)) if value is not None}
+        try:
+            resp = await self._http.post("/outbox", json=outcome, timeout=OUTBOX_TIMEOUT)
+        except httpx.HTTPError as e:
+            raise AgentError("unavailable", type(e).__name__) from e
+        if resp.status_code == 204:
+            return None
+        if resp.status_code != 200:
+            raise AgentError("failed", f"HTTP {resp.status_code}")
+        try:
+            data = resp.json()
+            return OutboxMessage(
+                str(data["id"]), str(data["group"]), str(data["text"]), bool(data["markdown"]),
+                tuple(base64.b64decode(i, validate=True) for i in data["images"]), data.get("approval"),
+            )
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            raise AgentError("failed", f"Malformed message: {type(e).__name__}") from e
 
 
 def _event(line: str) -> dict:

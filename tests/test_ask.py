@@ -29,6 +29,7 @@ class FakeAgent:
         self.questions = []
         self.contexts = []
         self.senders = []
+        self.groups = []
         self.pictures = []
         self.error = error
         self.search = search
@@ -39,10 +40,13 @@ class FakeAgent:
         self.decided = asyncio.Event()
         self.gate: asyncio.Event | None = None  # set to make asks hang until it's set
 
-    async def ask(self, question, model, context=None, *, sender=None, picture=None, on_approval=None, on_status=None):
+    async def ask(
+        self, question, model, context=None, *, group_id=None, sender=None, picture=None, on_approval=None, on_status=None,
+    ):
         self.questions.append((question, model))
         self.contexts.append(context)
         self.senders.append(sender)
+        self.groups.append(group_id)
         self.pictures.append(picture)
         for status in self.statuses:
             on_status(status)
@@ -453,6 +457,7 @@ async def test_a_mention_is_answered_with_only_that_message():
     await finish_tasks(bot)
     assert bot.agent.questions == [("@Ušatec what's @Carol's name?", "agentic")]
     assert bot.agent.senders == ["Alice"]
+    assert bot.agent.groups == [GROUP]
     assert bot.agent.contexts == [None]
     assert bot.signal.sent[-1][1].startswith("Python 3.15 is out.")
     # Like a command, it's not chat to summarize.
