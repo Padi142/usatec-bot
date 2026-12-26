@@ -23,7 +23,8 @@ async def main() -> None:
     cfg = Config.from_env()
     store = MessageStore(cfg.db_path, cfg.history_limit)
     signal = SignalClient(cfg.signal_api_url, cfg.signal_number)
-    llm = LLMClient(cfg.llm_base_url, cfg.llm_api_key, cfg.llm_timeout)
+    agent = AgentClient(cfg.agent_url) if cfg.agent_url else None
+    llm = LLMClient(cfg.llm_base_url, cfg.llm_api_key, cfg.llm_timeout, on_use=agent.count if agent else None)
     cats = CatClient()
     cat_gen = CatGenClient(cfg.cat_gen_api_key) if cfg.cat_gen_api_key else None
     stickers = Stickers(signal)
@@ -33,7 +34,6 @@ async def main() -> None:
     courses = CourseClient()
     muni_courses = MuniCourseClient()
     kachna = KachnaClient()
-    agent = AgentClient(cfg.agent_url) if cfg.agent_url else None
     own_uuid = account_uuid(Path(cfg.signal_cli_dir), cfg.signal_number) if cfg.signal_cli_dir else None
     if own_uuid is None and agent is not None:
         logging.getLogger(__name__).warning("The bot's account UUID is unknown, so it may not notice mentions")

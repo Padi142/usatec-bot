@@ -12,6 +12,8 @@
  *     200 {id, group, text, markdown, images, approval?}, or 204 when nothing came up for a while.
  *     The bot calls this all the time. It says which message it posted, or couldn't, with the next
  *     call. approval is the id for /approvals when the group has to confirm text. See src/tasks.ts.
+ *   POST /usage {model, input, cached, output, cost} -> 204, after adding a model call the bot made
+ *     itself, like for /tldr, to the tokens used. See src/usage.ts.
  *   GET /health -> 200 {ok: true, search, code, browser}
  *
  * The last line is always the answer or an error. report is plain text saying what went wrong,
@@ -33,6 +35,8 @@ import { e2bSandboxes, GroupSandbox } from "./sandbox.js";
 import { formatFailure } from "./report.js";
 import { Store } from "./store.js";
 import { createTasks, Outcome, type Tasks } from "./tasks.js";
+import { ModelUse } from "./usage.js";
+import { localDay } from "./when.js";
 
 /**
  * The bot sends at most 21,300 characters: a 16,000-character question, a name of 200, a group id of
@@ -65,13 +69,13 @@ async function readBody(req: http.IncomingMessage): Promise<string> {
 export function createHandler(
   ask: Ask,
   { defaultModel, ...capabilities }: Capabilities & { defaultModel: string },
-  { approvals = createApprovals(), tasks }: { approvals?: Approvals; tasks?: Tasks } = {},
+  { approvals = createApprovals(), tasks, store }: { approvals?: Approvals; tasks?: Tasks; store?: Store } = {},
 ) {
   let running = 0;
   return async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
     if (req.method === "GET" && req.url === "/health") return send(res, 200, { ok: true, ...capabilities });
     const approvalId = /^\/approvals\/([0-9a-f-]{36})$/.exec(req.url ?? "")?.[1];
-    if (req.url !== "/ask" && req.url !== "/outbox" && approvalId === undefined) return send(res, 404, { error: "not_found" });
+    if (req.url !== "/ask" && req.url !== "/outbox" && req.url !== "/usage" && approvalId === undefined) return send(res, 404, { error: "not_found" });
     if (req.method !== "POST") return send(res, 405, { error: "method_not_allowed" });
 
     let json: unknown;
@@ -85,6 +89,13 @@ export function createHandler(
       if (!decision.success) return send(res, 400, { error: "invalid_request" });
       if (!approvals.decide(approvalId, decision.data.approved)) return send(res, 404, { error: "not_found" });
       return send(res, 200, { ok: true });
+    }
+    if (req.url === "/usage") {
+      const use = ModelUse.safeParse(json);
+      if (!use.success) return send(res, 400, { error: "invalid_request" });
+      if (store === undefined) return send(res, 404, { error: "not_found" });
+      store.addUse(localDay(), use.data);
+      return void res.writeHead(204).end();
     }
     // Stop working or waiting when the bot gives up on the request.
     const abort = new AbortController();
@@ -172,7 +183,7 @@ function main(): void {
     code: e2bApiKey !== undefined,
     browser: browserURL !== undefined,
     defaultModel,
-  }, { approvals, tasks });
+  }, { approvals, tasks, store });
   http
     .createServer((req, res) => {
       handler(req, res).catch((err: unknown) => {

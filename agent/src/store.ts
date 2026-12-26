@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import type { ModelUse } from "./usage.js";
 
 /** All facts together, in characters. They're part of every request, so they have to stay few. */
 export const MAX_FACTS_CHARS = 3_000;
@@ -56,6 +57,17 @@ CREATE TABLE IF NOT EXISTS jobs (
   prompt   TEXT NOT NULL,
   running  INTEGER NOT NULL DEFAULT 0
 );
+-- Tokens used per Prague day and model, see src/usage.ts. input includes cached, and cost is in dollars.
+CREATE TABLE IF NOT EXISTS model_use (
+  day    TEXT NOT NULL,
+  model  TEXT NOT NULL,
+  calls  INTEGER NOT NULL,
+  input  INTEGER NOT NULL,
+  cached INTEGER NOT NULL,
+  output INTEGER NOT NULL,
+  cost   REAL NOT NULL,
+  PRIMARY KEY (day, model)
+);
 -- Messages the bot hasn't posted yet.
 CREATE TABLE IF NOT EXISTS outbox (
   id       INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -80,6 +92,8 @@ const Schedule = z.object({
 export type Schedule = z.infer<typeof Schedule>;
 const Job = z.object({ id: z.number(), group_id: z.string(), sender: z.string(), title: z.string(), prompt: z.string(), running: z.number() });
 export type Job = z.infer<typeof Job>;
+const UsedModel = z.object({ model: z.string(), calls: z.number(), input: z.number(), cached: z.number(), output: z.number(), cost: z.number() });
+export type UsedModel = z.infer<typeof UsedModel>;
 const Post = z.object({
   group_id: z.string(),
   text: z.string(),
@@ -239,6 +253,33 @@ export class Store {
   /** False when it's already gone, for example because someone cancelled it. */
   removeJob(id: number): boolean {
     return this.#db.prepare("DELETE FROM jobs WHERE id = ?").run(id).changes > 0;
+  }
+
+  /** Add one model call to what was used that day. */
+  addUse(day: string, { model, input, cached, output, cost }: ModelUse): void {
+    this.#db
+      .prepare(
+        `INSERT INTO model_use (day, model, calls, input, cached, output, cost) VALUES (?, ?, 1, ?, ?, ?, ?)
+         ON CONFLICT (day, model) DO UPDATE SET calls = calls + 1, input = input + excluded.input,
+           cached = cached + excluded.cached, output = output + excluded.output, cost = cost + excluded.cost`,
+      )
+      .run(day, model, input, cached, output, cost);
+  }
+
+  /** What each model used since a day, that one included, the most used model first. */
+  usedSince(day: string): UsedModel[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT model, SUM(calls) AS calls, SUM(input) AS input, SUM(cached) AS cached, SUM(output) AS output, SUM(cost) AS cost
+         FROM model_use WHERE day >= ? GROUP BY model ORDER BY SUM(input + output) DESC, model`,
+      )
+      .all(day);
+    return z.array(UsedModel).parse(rows);
+  }
+
+  /** The first day anything was counted. */
+  firstUseDay(): string | undefined {
+    return z.object({ day: z.string().nullable() }).parse(this.#db.prepare("SELECT MIN(day) AS day FROM model_use").get()).day ?? undefined;
   }
 
   /** The ids of the messages the bot hasn't posted yet, oldest first. */

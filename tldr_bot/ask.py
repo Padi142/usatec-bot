@@ -6,17 +6,21 @@ it replies to (if any) and a model slug, never other messages of the group. It r
 container, without the bot's secrets.
 """
 
+import asyncio
 import base64
 import binascii
 import json
+import logging
 import re
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Literal
 
 import httpx
 
-from .llm import redact
+from .llm import ModelUse, redact
+
+log = logging.getLogger(__name__)
 
 ASK_RE = re.compile(r"^\s*/(?:ask|prompt)(?:\s+(.*?))?\s*$", re.IGNORECASE | re.DOTALL)
 
@@ -123,8 +127,10 @@ class AgentClient:
 
     def __init__(self, base_url: str, timeout: float = ASK_TIMEOUT, transport: httpx.AsyncBaseTransport | None = None):
         self._http = httpx.AsyncClient(base_url=base_url, timeout=timeout, transport=transport)
+        self._counting: set[asyncio.Task[None]] = set()
 
     async def close(self) -> None:
+        await asyncio.gather(*self._counting)
         await self._http.aclose()
 
     async def ask(
@@ -192,6 +198,18 @@ class AgentClient:
             raise AgentError("unavailable", type(e).__name__) from e
         return resp.status_code == 200
 
+
+    def count(self, use: ModelUse) -> None:
+        """Have the agent add a model call that the bot made itself to the tokens used. Nobody waits for it."""
+        task = asyncio.create_task(self._count(use))
+        self._counting.add(task)
+        task.add_done_callback(self._counting.discard)
+
+    async def _count(self, use: ModelUse) -> None:
+        try:
+            (await self._http.post("/usage", json=asdict(use), timeout=10)).raise_for_status()
+        except httpx.HTTPError as e:
+            log.warning("Counting tokens failed: %s", type(e).__name__)
 
     async def next_message(self, *, model: str | None = None, sent: str | None = None, failed: str | None = None) -> OutboxMessage | None:
         """Wait for the next message to post, or None when there's none for now. Raises AgentError.

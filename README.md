@@ -109,6 +109,10 @@ along with each question. "Forget our conversation" clears it. It also keeps sho
 "Bob is vegan", up to 3000 characters in total, and replies with a 🧠 line whenever it changes one. Ask
 what it remembers, or tell it to forget something.
 
+**Token use.** Ask how many tokens it used. It adds up what e-INFRA reports with every answer, by day and model,
+including `/tldr`, pictures and reactions, and keeps only those numbers. It can't read
+<https://llm.ai.e-infra.cz/usage>, which needs a person's sign-in and covers their whole account.
+
 **Reminders and background jobs.** Just ask, in your own words. The bot posts a line with an ID, like S3
 or J4, whenever one is set up or cancelled, and never needs a 👍 for that.
 

@@ -3,7 +3,7 @@
 import logging
 import re
 import base64
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 
@@ -95,6 +95,16 @@ class Choice:
     confidence: float  # the model's probability for this label, from 0 to 1
 
 
+@dataclass(frozen=True)
+class ModelUse:
+    """What one model call took. Cached tokens are part of the input, and the cost is in dollars."""
+    model: str
+    input: int
+    cached: int
+    output: int
+    cost: float
+
+
 MAX_LOGGED_CHARS = 100
 _SECRET_RES = (
     (re.compile(r"\b(bearer|basic)\s+[^\s\"',}]+", re.IGNORECASE), r"\1 [redacted]"),
@@ -132,8 +142,26 @@ def _llm_errors() -> Iterator[None]:
         raise LLMError(f"{type(e).__name__}: {redact(str(e))}") from e
 
 
+def _model_use(resp: httpx.Response, model: str) -> ModelUse | None:
+    """What a model's answer says it took, or None if it doesn't. /systemone names its tokens differently."""
+    try:
+        usage = resp.json()["usage"]
+        return ModelUse(
+            model,
+            int(usage["prompt_tokens"] if "prompt_tokens" in usage else usage["input_tokens"]),
+            int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0),
+            int(usage["completion_tokens"] if "completion_tokens" in usage else usage["output_tokens"]),
+            float(resp.headers.get("x-litellm-response-cost", 0)),
+        )
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
 class LLMClient:
-    def __init__(self, base_url: str, api_key: str | None, timeout: float):
+    """on_use hears what every model call took. It must not block or fail."""
+
+    def __init__(self, base_url: str, api_key: str | None, timeout: float, on_use: Callable[[ModelUse], None] | None = None):
+        self._on_use = on_use
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self._http = httpx.AsyncClient(base_url=base_url, headers=headers, timeout=timeout)
         # Separate client, so the API key never goes to the status host.
@@ -181,6 +209,14 @@ class LLMClient:
             log.warning("Model status lookup failed: %s", e)
             return {}
 
+    async def _ask(self, path: str, body: dict, timeout: float | None = None) -> dict:
+        """A model's answer, whose tokens are counted. None keeps the client's own timeout, which summaries need."""
+        resp = await self._http.post(path, json=body, **({} if timeout is None else {"timeout": timeout}))
+        resp.raise_for_status()
+        if self._on_use is not None and (use := _model_use(resp, body["model"])) is not None:
+            self._on_use(use)
+        return resp.json()
+
     async def choose(self, state: str, instructions: str, criteria: Mapping[str, str], model: str) -> Choice:
         """Have a decision model pick one of the criteria's labels for `state`.
 
@@ -188,9 +224,9 @@ class LLMClient:
         no prompt or answer parsing. https://huggingface.co/vllm-sr/d3-flash
         """
         with _llm_errors():
-            resp = await self._http.post(
+            data = await self._ask(
                 "/systemone",
-                json={
+                {
                     "model": model,
                     "state": state,
                     "questions": {
@@ -199,8 +235,7 @@ class LLMClient:
                 },
                 timeout=QUICK_TIMEOUT,
             )
-            resp.raise_for_status()
-            answer = resp.json()["answers"]["answer"]
+            answer = data["answers"]["answer"]
             return Choice(answer["choice"], answer["confidence"])
 
     async def summarize(self, transcript: str, model: str) -> str:
@@ -255,14 +290,8 @@ class LLMClient:
     async def _chat(self, model: str, messages: list[dict], timeout: float | None = None, **options: float) -> str:
         """The model's answer to messages. options are request fields like temperature."""
         with _llm_errors():
-            resp = await self._http.post(
-                "/chat/completions",
-                json={"model": model, "messages": messages, **options},
-                # None keeps the client's own timeout, which summaries need.
-                **({} if timeout is None else {"timeout": timeout}),
-            )
-            resp.raise_for_status()
-            content = resp.json()["choices"][0]["message"]["content"] or ""
+            data = await self._ask("/chat/completions", {"model": model, "messages": messages, **options}, timeout)
+            content = data["choices"][0]["message"]["content"] or ""
             if not isinstance(content, str):
                 raise TypeError(f"content is a {type(content).__name__}, not text")
 

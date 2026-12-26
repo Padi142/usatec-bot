@@ -20,6 +20,7 @@ import type { Store } from "./store.js";
 import type { Tasks } from "./tasks.js";
 import { citationKey, fetchTool, findUrls, SourceLog, webSearchTool, type Source } from "./tools.js";
 import { toolOutputError, Trace } from "./trace.js";
+import { UsageCounter } from "./usage.js";
 import { formatTime } from "./when.js";
 
 /** Model calls per question. Code work takes many, so the time limit is usually what ends it. */
@@ -249,12 +250,13 @@ export type Ask = (request: AskRequest, options?: AskOptions) => Promise<AskResp
 /** An `ask` function for the configured endpoint. `model` overrides it for tests. */
 export function createAsk(config: AgentConfig, model?: (slug: string) => LanguageModel): Ask {
   const inTurn = createQueue(MAX_MODEL_CALLS);
+  const used = new UsageCounter(config.store);
   const provider = createOpenAICompatible({
     name: "einfra",
     baseURL: config.baseURL,
     apiKey: config.apiKey,
     // Answers aren't streamed, so this lasts until the model is done.
-    fetch: (input, init) => inTurn(() => patientFetch(input, init)),
+    fetch: used.counted((input, init) => inTurn(() => patientFetch(input, init))),
   });
   const languageModel = model ?? ((slug: string) => provider.chatModel(slug));
   const search = config.exaApiKey !== undefined;
@@ -293,6 +295,7 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
       ...keyTools(store, run),
       send_image: sendImageTool(run, sandbox, config.fetchPolicy),
       ...memoryTools(store, run),
+      token_usage: used.tool(),
       ...mcp.tools(run),
       ...(config.exaApiKey !== undefined ? { web_search: webSearchTool(config.exaApiKey, log) } : {}),
       ...(sandbox ? { run_code: runCodeTool(sandbox, home !== undefined) } : {}),

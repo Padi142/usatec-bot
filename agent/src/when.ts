@@ -8,6 +8,13 @@ const TIME = new Intl.DateTimeFormat("en-GB", { timeZone: TIME_ZONE, dateStyle: 
 
 export const formatTime = (time: Date | number) => TIME.format(time);
 
+// Swedish dates look like 2026-12-18.
+const DAY = new Intl.DateTimeFormat("sv-SE", { timeZone: TIME_ZONE, dateStyle: "short" });
+/** The day it is in Prague, like 2026-12-18. */
+export const localDay = (time: Date | number = Date.now()) => DAY.format(time);
+/** The day this many days before another one. */
+export const daysBefore = (day: string, days: number) => new Date(Date.parse(day) - days * 86_400_000).toISOString().slice(0, 10);
+
 /** The model's input for a time. It fills in exactly one of these. */
 export const whenInput = {
   at: z.string().optional().describe("Once, at this Prague time, like 2026-12-18T18:00"),

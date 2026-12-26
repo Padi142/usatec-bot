@@ -760,3 +760,44 @@ async def test_a_reply_that_starts_with_silent_is_ordinary_chat(text, answered):
     assert bool(bot.agent.questions) == answered
     assert bool(bot.signal.sent) == answered
     assert len(bot.store.last_before(GROUP, 99, 10)) == (0 if answered else 1)
+
+
+async def test_tokens_of_the_bots_own_model_calls_reach_the_agent():
+    sent = []
+
+    def agent_handler(request: httpx.Request):
+        assert request.url.path == "/usage"
+        sent.append(json.loads(request.content))
+        return httpx.Response(204)
+
+    def llm_handler(request: httpx.Request):
+        headers = {"x-litellm-response-cost": "0.5"}
+        if request.url.path.endswith("/systemone"):
+            answer = {"answers": {"answer": {"choice": "a", "confidence": 0.9}}, "usage": {"input_tokens": 86, "output_tokens": 0}}
+            return httpx.Response(200, json=answer, headers=headers)
+        usage = {"prompt_tokens": 54, "completion_tokens": 49, "prompt_tokens_details": {"cached_tokens": 20}}
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Hi"}}], "usage": usage}, headers=headers)
+
+    agent = AgentClient("http://agent:8787", transport=httpx.MockTransport(agent_handler))
+    llm = LLMClient("http://llm/v1", None, 10, on_use=agent.count)
+    llm._http._transport = httpx.MockTransport(llm_handler)
+    assert await llm.summarize("[t] A: hi", "deepseek") == "Hi"
+    await llm.choose("hi", "Which?", {"a": "A"}, "d3")
+    await agent.close()
+    assert sent == [
+        {"model": "deepseek", "input": 54, "cached": 20, "output": 49, "cost": 0.5},
+        {"model": "d3", "input": 86, "cached": 0, "output": 0, "cost": 0.5},
+    ]
+
+
+async def test_a_summary_doesnt_need_its_tokens_counted():
+    def down(request: httpx.Request):
+        raise httpx.ConnectError("no agent")
+
+    agent = AgentClient("http://agent:8787", transport=httpx.MockTransport(down))
+    llm = LLMClient("http://llm/v1", None, 10, on_use=agent.count)
+    for usage in ({"prompt_tokens": 1, "completion_tokens": 1}, None, "odd"):
+        body = {"choices": [{"message": {"content": "Hi"}}], "usage": usage}
+        llm._http._transport = httpx.MockTransport(lambda r, body=body: httpx.Response(200, json=body))
+        assert await llm.summarize("[t] A: hi", "deepseek") == "Hi"
+    await agent.close()
