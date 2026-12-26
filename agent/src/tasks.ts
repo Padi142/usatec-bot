@@ -20,11 +20,13 @@ import { toLine, type Job, type Schedule, type Store } from "./store.js";
 import { describeWhen, formatTime, nextRun, parseWhen, WhenError, whenInput, type WhenInput } from "./when.js";
 
 /** Reminders and scheduled prompts together. */
-export const MAX_SCHEDULES = 20;
+export const MAX_SCHEDULES = 100;
 /** Jobs queued or running. A scheduled prompt also waits while this many results are undelivered. */
-export const MAX_JOBS = 5;
+export const MAX_JOBS = 20;
+/** Jobs that run at the same time. The others wait. */
+export const PARALLEL_JOBS = 4;
 /** How often something may repeat. Each run of a prompt can take many model calls. */
-export const MIN_GAP_MS = { reminder: 3_600_000, prompt: 6 * 3_600_000 };
+export const MIN_GAP_MS = { reminder: 5 * 60_000, prompt: 3_600_000 };
 /** How long the bot's call waits for a message. The bot allows for a little more, see tldr_bot/ask.py. */
 export const POLL_MS = 25_000;
 /** A run this much after its time says so. Shorter delays are just the bot reconnecting. */
@@ -66,7 +68,8 @@ export type Tasks = ReturnType<typeof createTasks>;
 
 export function createTasks(store: Store, approvals: Approvals) {
   let agent: { ask: Ask; model: string } | undefined;
-  let running: { id: number; abort: AbortController } | undefined;
+  /** What stops each running job, by its id. */
+  const running = new Map<number, AbortController>();
   /** Jobs' actions that the group hasn't been asked about yet, by message id. */
   const requests = new Map<string, Message>();
   /** Messages the bot couldn't post. After a restart they're simply tried again. */
@@ -157,15 +160,16 @@ export function createTasks(store: Store, approvals: Approvals) {
     }
   }
 
-  /** Run queued jobs, one at a time. */
+  /** Run queued jobs, up to PARALLEL_JOBS at once. */
   async function work(): Promise<void> {
-    if (agent === undefined || running !== undefined) return;
+    if (agent === undefined || running.size >= PARALLEL_JOBS) return;
     const job = store.startNextJob();
     if (job === null) return;
     const { ask, model } = agent;
     const { id, group_id, sender, title, prompt } = job;
     const abort = new AbortController();
-    running = { id, abort };
+    running.set(id, abort);
+    void work(); // The next one doesn't have to wait for this one.
     const started = Date.now();
     const name = `${jobName(job)} for ${sender}: ${title}`;
     const finish = (report: Omit<Parameters<Store["addPost"]>[0], "group_id">, notices: string[] = []) =>
@@ -200,7 +204,7 @@ export function createTasks(store: Store, approvals: Approvals) {
       );
     } finally {
       abort.abort(); // Nothing of it may go on, like an action that's still waiting for a 👍.
-      running = undefined;
+      running.delete(id);
       changed();
       void work();
     }
@@ -265,7 +269,7 @@ export function createTasks(store: Store, approvals: Approvals) {
         execute: async ({ title, prompt, ...when }) => addSchedule(clean(toLine(title)), prompt, when),
       }),
       start_job: tool({
-        description: "Work on something in the background, when someone asks for that or it will clearly take minutes. The result is posted by itself. Jobs run one at a time.",
+        description: "Work on something in the background, when someone asks for that or it will clearly take minutes. The result is posted by itself.",
         inputSchema: z.object({ title, prompt }),
         execute: async ({ title, prompt }) => {
           if (store.jobs().length >= MAX_JOBS) return { error: `There are already ${MAX_JOBS} jobs queued or running. Wait for one to finish, or cancel one` };
@@ -306,7 +310,7 @@ export function createTasks(store: Store, approvals: Approvals) {
             if (job !== undefined) store.removeJob(job.id);
             store.addPost({ group_id: group, text: `🚫 ${toLine(sender)} cancelled ${wanted}: ${found.title}` });
           });
-          if (job !== undefined && running?.id === job.id) running.abort.abort();
+          if (job !== undefined) running.get(job.id)?.abort();
           changed();
           return { cancelled: wanted, note: CONFIRMED };
         },

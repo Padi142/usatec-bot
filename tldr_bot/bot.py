@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from . import ask
-from .ask import AgentClient, AgentError, AskCommand, OutboxMessage, format_answer, parse_ask_command, split_model
+from .ask import AgentClient, AgentError, OutboxMessage, ReplyContext, format_answer, parse_ask_command, split_model
 from .cats import GRID_LAYOUTS, CatClient, CatError, CatGenClient
 from .commands import normalize_command
 from .config import Config
@@ -33,7 +33,7 @@ from .features import (
 )
 from .kachna import KachnaClient, KachnaError, format_kachna, parse_kachna_command
 from .live_reply import LiveReply
-from .llm import QUICK_TIMEOUT, LLMClient, LLMError, ModelInfo, ReplyContext
+from .llm import QUICK_TIMEOUT, LLMClient, LLMError, ModelInfo
 from .reactions import (
     INSTRUCTIONS,
     MAX_DESCRIPTION_CHARS,
@@ -98,7 +98,6 @@ log = logging.getLogger(__name__)
 
 MACKA_RE = re.compile(r"^\s*/macka\s*$", re.IGNORECASE)
 MACKA_GEN_RE = re.compile(r"^\s*/mackagen(?:\s+(.*?))?\s*$", re.IGNORECASE | re.DOTALL)
-PROMPT_RE = re.compile(r"^\s*/prompt(?:\s+(.*?))?\s*$", re.IGNORECASE | re.DOTALL)
 
 # CET/CEST. The tzdata package is a dependency because slim Docker images
 # often ship without the system zoneinfo database.
@@ -108,7 +107,6 @@ BOT_NAME = "Ušatec"
 # Reactions that confirm or refuse what the agent wants to do, in any skin tone.
 APPROVE_EMOJI = "👍"
 THINKING_STATUS = "💭 Thinking…"
-QUEUED_STATUS = "⏳ Finishing something else first…"
 DECLINE_EMOJI = "👎"
 # Replies to a confirmation request that mean the same as those reactions.
 APPROVE_WORDS = frozenset({"yes", "yep", "yeah", "sure", "ok", "okay", "ano", "jo", "jj", "jasně", "jasne", APPROVE_EMOJI})
@@ -158,14 +156,14 @@ MAX_PENDING_REACTIONS = 20
 MAX_STICKER_DESCRIPTIONS = 1000
 # A sticker whose picture couldn't be described is judged by its emoji alone for this long.
 STICKER_RETRY_AFTER = 3600.0
-# The most of a replied-to message's text that /prompt and /ask pass on, so a huge one can't blow up the request.
+# The most of a replied-to message's text that the agent gets, so a huge one can't blow up the request.
 MAX_REPLY_TEXT_CHARS = 2000
 
 # Images the bot sent itself, kept so /sticker works on replies to them. They don't
 # come back as events, so there's no attachment id to fetch them by later.
 MAX_OWN_IMAGES = 50
 # Picture descriptions of messages to the bot, kept for replies to them.
-MAX_MENTION_PICTURES = 100
+MAX_QUESTION_PICTURES = 100
 # Messages the bot sent, so a link in one of them never gets embedded.
 MAX_OWN_MESSAGES = 200
 # Posts embedded at the same time, across all groups.
@@ -331,20 +329,6 @@ def parse_model_command(text: str) -> ModelCommand | None:
     return ModelCommand(slug=words[1] if len(words) == 2 else None)
 
 
-@dataclass(frozen=True)
-class PromptCommand:
-    text: str | None = None  # everything after /prompt, possibly starting with a model slug; None shows the usage
-
-
-def parse_prompt_command(text: str) -> PromptCommand | None:
-    """Parse "/prompt [slug] <prompt>". Returns None for other commands.
-
-    Whether the first word is a slug depends on the model list, see ask.split_model.
-    """
-    m = PROMPT_RE.match(text)
-    return PromptCommand(text=m[1] or None) if m else None
-
-
 def find_model(models: list[ModelInfo], slug: str) -> ModelInfo | None:
     """Look up a slug the way a phone keyboard might capitalize it."""
     return next((m for m in models if m.slug.lower() == slug.lower()), None)
@@ -407,7 +391,7 @@ def _whole_words(text: str, limit: int) -> str:
 
 
 def reply_context(raw: str, text: str, picture: str | None) -> ReplyContext | None:
-    """A replied-to message as /prompt and /ask pass it on, cut to fit. None without text or a picture, like a sticker.
+    """A replied-to message as the agent gets it, cut to fit. None without text or a picture, like a sticker.
 
     raw is its text as written and text the same with mentions rendered. Both are cut to
     MAX_REPLY_TEXT_CHARS: text with "…", raw before the word the limit cuts through, so /ask
@@ -434,7 +418,7 @@ def _without_heading(summary: str) -> str:
 
 
 def _ask_error_reply(error: AgentError | TimeoutError, model: str) -> str:
-    """What to tell the sender when /ask fails."""
+    """What to tell the sender when the agent fails."""
     code = error.code if isinstance(error, AgentError) else "timeout"
     match code:
         case "unavailable":
@@ -492,10 +476,7 @@ class TldrBot:
         self.kachna = kachna or KachnaClient()
         self.agent = agent
         self.own_uuid = own_uuid
-        self._asks_running = 0
-        # Mentions are answered one at a time, so the conversation stays in order.
-        self._mention_turn = asyncio.Lock()
-        self._pending_mentions = 0
+        self._pending_questions = 0
         # (group id, timestamp) of messages asking to confirm something, to the agent's approval id.
         self._approvals: dict[tuple[str, int], str] = {}
         # Confirmation requests being sent, and 👍/👎 reactions that came in meanwhile. Someone can react
@@ -504,14 +485,12 @@ class TldrBot:
         self._early_reactions: dict[tuple[str, int], bool] = {}
         # What the pictures of messages to the bot show, oldest first, for replies to them. Not in the
         # store, because those messages aren't. (group id, sender id, timestamp) to description.
-        self._mention_pictures: dict[tuple[str, str, int], str] = {}
+        self._question_pictures: dict[tuple[str, str, int], str] = {}
         self._tasks: set[asyncio.Task] = set()
         # Pack edits read the pack and upload a new one, so they take turns.
         self._sticker_lock = asyncio.Lock()
         # (group id, timestamp) to image, oldest first.
         self._own_images: dict[tuple[str, int], bytes] = {}
-        # Models with a summary running. Each runs one at a time, across all groups.
-        self._busy_models: set[str] = set()
         self._reaction_slot = asyncio.Semaphore(1)
         self._pending_reactions = 0
         # Stickers seen before, oldest first: the description, or None if it failed, and when.
@@ -674,13 +653,6 @@ class TldrBot:
             case GroupMessage() if (model_command := parse_model_command(command_text)) is not None:
                 log.info("/model from %s in group %s", event.sender_name, event.group_id)
                 self._spawn(self.run_model(event, model_command))
-            case GroupMessage() if (ask_command := parse_ask_command(command_body)) is not None:
-                log.info("/ask from %s in group %s", event.sender_name, event.group_id)
-                self._spawn(self.run_ask(event, ask_command))
-            # The body, so that a /prompt sent as a reply still counts as one.
-            case GroupMessage() if (prompt_command := parse_prompt_command(command_body)) is not None:
-                log.info("/prompt from %s in group %s", event.sender_name, event.group_id)
-                self._spawn(self.run_prompt(event, prompt_command))
             case GroupMessage() if (sticker_command := parse_sticker_command(command_body)) is not None:
                 log.info("/sticker from %s in group %s", event.sender_name, event.group_id)
                 self._spawn(self.run_sticker(event, sticker_command))
@@ -692,14 +664,14 @@ class TldrBot:
                 self._spawn(self.run_react_command(event, react_command))
             case GroupMessage() if self._decides_by_reply(event):
                 pass
-            case GroupMessage() if (
+            case GroupMessage() if (asked := parse_ask_command(command_body)) is not None or (
                 self.agent is not None and self._is_for_bot(event) and parse_command(command_body) is None
             ):
                 log.info("Addressed by %s in group %s", event.sender_name, event.group_id)
                 # Like a command, it isn't stored for /tldr. Its picture can still become a sticker.
                 if event.image:
                     self.store.add_image(event.group_id, event.sender_id, event.timestamp, event.image.id)
-                self._spawn(self.run_mention(event))
+                self._spawn(self.run_question(event, asked))
             case GroupMessage():
                 # Any picture can become a sticker later, even one sent with /tldr or delivered twice.
                 if event.image:
@@ -1379,7 +1351,7 @@ class TldrBot:
         model = self.current_model if command.model is None else await self._resolve_model(msg, command.model)
         if model is None:
             return
-        await self._one_per_model(msg, model, lambda: self._summarize(msg, command, model))
+        await self._summarize(msg, command, model)
 
     async def _resolve_model(self, msg: GroupMessage, slug: str) -> str | None:
         """The exact slug of a chat model. On None, the sender has already been told why."""
@@ -1393,37 +1365,6 @@ class TldrBot:
             await self.reply(msg, f"I don't know the model {slug}. /model lists the available ones.")
             return None
         return found.slug
-
-    async def _one_per_model(self, msg: GroupMessage, model: str, generate: Callable[[], Awaitable[None]]) -> bool:
-        """Run a generation, unless this model already has one running. Returns whether it ran."""
-        # No await between the check and the add, so this can't race.
-        if model in self._busy_models:
-            await self.reply(msg, f"I'm still working on another request with {model}, try again once it's done.")
-            return False
-        self._busy_models.add(model)
-        try:
-            await generate()
-        finally:
-            self._busy_models.discard(model)
-        return True
-
-    async def run_prompt(self, msg: GroupMessage, command: PromptCommand) -> None:
-        try:
-            await self._run_prompt(msg, command)
-        except Exception:
-            log.exception("/prompt failed")
-
-    async def _run_prompt(self, msg: GroupMessage, command: PromptCommand) -> None:
-        if command.text is None:
-            await self.reply(
-                msg,
-                "Usage: /prompt <prompt>, or /prompt <slug> <prompt> to use another model.\n"
-                "/model lists the available slugs.",
-            )
-            return
-        slug, prompt = await self._split_model(command.text, "/prompt")
-        model = slug or self.current_model
-        await self._one_per_model(msg, model, lambda: self._answer_prompt(msg, prompt, model))
 
     def _is_bot(self, uuid: str, number: str | None) -> bool:
         return number == self.cfg.signal_number or (self.own_uuid is not None and uuid == self.own_uuid)
@@ -1455,43 +1396,59 @@ class TldrBot:
         self._spawn(self._decide(self._approvals.pop(target), word in APPROVE_WORDS))
         return True
 
-    async def run_mention(self, msg: GroupMessage) -> None:
+    async def run_question(self, msg: GroupMessage, asked: str | None = None) -> None:
         try:
-            await self._run_mention(msg)
+            await self._run_question(msg, asked)
         except Exception:
-            log.exception("Answering a mention failed")
+            log.exception("Answering a message failed")
 
-    async def _run_mention(self, msg: GroupMessage) -> None:
-        """Answer a message that's for the bot. The agent gets this message and the one it replies to, nothing else."""
-        # The bot's own name, whatever its profile says, so the model knows who's meant.
-        mentions = [
-            replace(m, uuid="", fallback=BOT_NAME) if self._is_bot(m.uuid, m.number) else m for m in msg.mentions
-        ]
-        question = render_mentions(msg.body or "", mentions, self.store.display_name).strip()
-        question = question or f"@{BOT_NAME}"  # a reply with just a picture
-        if len(question) > ask.MAX_MENTION_CHARS:
-            await self.reply(msg, f"That message is too long for me, the limit is {ask.MAX_MENTION_CHARS} characters.")
+    async def _run_question(self, msg: GroupMessage, asked: str | None) -> None:
+        """Answer a message that's for the bot. The agent gets this message and the one it replies to, nothing else.
+
+        asked is what follows /ask or /prompt, None for a mention or a reply to the bot.
+        """
+        if self.agent is None:
+            await self.reply(msg, "I can't answer questions here (AGENT_URL is missing).")
             return
-        if self._pending_mentions >= ask.MAX_PENDING_MENTIONS:
-            await self.reply(msg, "I have too many messages waiting already, try again in a bit.")
+        if asked == "" and msg.quote is None and msg.image is None:
+            await self.reply(msg, f"What do you want to know? You can also just mention me: @{BOT_NAME} <question>")
             return
-        self._pending_mentions += 1
+        if asked is None:
+            # The bot's own name, whatever its profile says, so the model knows who's meant.
+            mentions = [
+                replace(m, uuid="", fallback=BOT_NAME) if self._is_bot(m.uuid, m.number) else m for m in msg.mentions
+            ]
+            question = render_mentions(msg.body or "", mentions, self.store.display_name).strip()
+        else:
+            question = asked
+        question = question or f"@{BOT_NAME}"  # just a picture, or a command in reply to something
+        if len(question) > ask.MAX_MESSAGE_CHARS:
+            await self.reply(msg, f"That message is too long for me, the limit is {ask.MAX_MESSAGE_CHARS} characters.")
+            return
+        if self._pending_questions >= ask.MAX_PENDING:
+            await self.reply(msg, f"I'm already working on {ask.MAX_PENDING} messages, try again in a bit.")
+            return
+        self._pending_questions += 1
         live = self._live_reply(msg)
+        model = self.cfg.ask_model
         try:
-            await live.start(QUEUED_STATUS if self._mention_turn.locked() else THINKING_STATUS)
-            async with self._mention_turn, asyncio.timeout(ask.ASK_TIMEOUT):
-                live.show(THINKING_STATUS)
+            async with asyncio.timeout(ask.ASK_TIMEOUT):
+                await live.start(THINKING_STATUS)
+                if asked is not None:
+                    # Only after a command: "@Ušatec deepseek is down?" is about the model, not for it.
+                    slug, question = await self._split_model(question)
+                    model = slug or model
                 picture = await self._picture_description(msg)
                 if picture is not None:
-                    self._mention_pictures[(msg.group_id, msg.sender_id, msg.timestamp)] = picture
-                    while len(self._mention_pictures) > MAX_MENTION_PICTURES:
-                        del self._mention_pictures[next(iter(self._mention_pictures))]
-                await self._answer_ask(msg, question, self.cfg.ask_model, live, picture)
+                    self._question_pictures[(msg.group_id, msg.sender_id, msg.timestamp)] = picture
+                    while len(self._question_pictures) > MAX_QUESTION_PICTURES:
+                        del self._question_pictures[next(iter(self._question_pictures))]
+                await self._answer_question(msg, question, model, live, picture)
         except TimeoutError:
-            log.error("Answering a mention took over %ss", ask.ASK_TIMEOUT)
-            await self._finish(msg, live, _ask_error_reply(TimeoutError(), self.cfg.ask_model))
+            log.error("Answering a message took over %ss", ask.ASK_TIMEOUT)
+            await self._finish(msg, live, _ask_error_reply(TimeoutError(), model))
         finally:
-            self._pending_mentions -= 1
+            self._pending_questions -= 1
 
     def _live_reply(self, msg: GroupMessage) -> LiveReply:
         # With Markdown, because the last edit is usually an answer. Status texts have none.
@@ -1602,71 +1559,10 @@ class TldrBot:
         except AgentError as e:
             log.error("Passing on a decision failed: %s", e)
 
-    async def run_ask(self, msg: GroupMessage, command: AskCommand) -> None:
-        try:
-            await self._run_ask(msg, command)
-        except Exception:
-            log.exception("/ask failed")
+    async def _split_model(self, text: str) -> tuple[str | None, str]:
+        """A leading model slug and the rest of a question. Without the model list, it's all the rest.
 
-    async def _run_ask(self, msg: GroupMessage, command: AskCommand) -> None:
-        # The whole command gets ASK_TIMEOUT from when it arrived, the model lookup included.
-        deadline = asyncio.get_running_loop().time() + ask.ASK_TIMEOUT
-        if self.agent is None:
-            await self.reply(msg, "/ask isn't set up (AGENT_URL is missing).")
-            return
-        if command.text is None:
-            await self.reply(
-                msg,
-                "Usage: /ask <question>, or /ask <slug> <question> to use another model.\n"
-                "I research it on the web and reply with sources.",
-            )
-            return
-        if len(command.text) > ask.MAX_QUESTION_CHARS:
-            await self.reply(msg, f"That question is too long, the limit is {ask.MAX_QUESTION_CHARS} characters.")
-            return
-        # The guards run before any work, so a busy bot costs no requests.
-        # No await from the checks to the reservation below, so a burst can't slip through.
-        if self._asks_running >= ask.MAX_PARALLEL_ASKS:
-            await self.reply(msg, "I'm researching another question, try again once it's done.")
-            return
-        if (busy := self._busy_ask_model(command.text)) is not None:
-            await self.reply(msg, f"I'm still working on another request with {busy}, try again once it's done.")
-            return
-        self._asks_running += 1
-        live = self._live_reply(msg)
-        try:
-            async with asyncio.timeout_at(deadline):
-                slug, question = await self._split_model(command.text, "/ask", ask.MODEL_SLUG_RE)
-                model = slug or self.cfg.ask_model
-                # The model may have got busy during the lookup, which _one_per_model checks again.
-                await self._one_per_model(msg, model, lambda: self._answer_ask(msg, question, model, live))
-        except TimeoutError:
-            log.error("/ask took over %ss", ask.ASK_TIMEOUT)
-            await self._finish(msg, live, _ask_error_reply(TimeoutError(), self.cfg.ask_model))
-        finally:
-            self._asks_running -= 1
-
-    def _busy_ask_model(self, text: str) -> str | None:
-        """The busy model a question would use, as far as that's known without the model list.
-
-        A first word that names a busy model is that model, since only real models get busy.
-        A question of one word always uses the default. Otherwise the first word might name
-        another, free model, which only the lookup can tell.
-        """
-        words = text.split(maxsplit=1)
-        if len(words) == 2:
-            first = words[0].lower()
-            if (busy := next((m for m in self._busy_models if m.lower() == first), None)) is not None:
-                return busy
-            return None
-        return self.cfg.ask_model if self.cfg.ask_model in self._busy_models else None
-
-    async def _split_model(
-        self, text: str, command: str, slug_re: re.Pattern[str] | None = None,
-    ) -> tuple[str | None, str]:
-        """A leading model slug and the rest of a /prompt or /ask. Without the model list, it's all the rest.
-
-        Only slugs that fully match slug_re count, so a model the receiver would reject is never picked.
+        Only slugs the agent accepts count, so one it would reject is never picked.
         """
         if len(text.split(maxsplit=1)) < 2:
             return None, text
@@ -1674,9 +1570,9 @@ class TldrBot:
             async with asyncio.timeout(QUICK_TIMEOUT):
                 models = await self.llm.available_models()
         except (LLMError, TimeoutError) as e:
-            log.warning("Model list failed, reading %s's first word as part of the text: %s", command, e)
+            log.warning("Model list failed, reading the first word as part of the question: %s", e)
             return None, text
-        return split_model(text, [m.slug for m in models if slug_re is None or slug_re.fullmatch(m.slug)])
+        return split_model(text, [m.slug for m in models if ask.MODEL_SLUG_RE.fullmatch(m.slug)])
 
     def _reply_context(self, msg: GroupMessage) -> ReplyContext | None:
         """The message msg replies to, for the model: its text and what its pictures show, without its author.
@@ -1689,11 +1585,11 @@ class TldrBot:
             return None
         text = render_mentions(quote.text, quote.mentions, self.store.display_name)
         picture = self.store.picture(msg.group_id, quote.author_ids, quote.timestamp) or next(
-            (p for a in quote.author_ids if (p := self._mention_pictures.get((msg.group_id, a, quote.timestamp)))), None,
+            (p for a in quote.author_ids if (p := self._question_pictures.get((msg.group_id, a, quote.timestamp)))), None,
         )
         return reply_context(quote.text, text, picture)
 
-    async def _answer_ask(
+    async def _answer_question(
         self, msg: GroupMessage, question: str, model: str, live: LiveReply, picture: str | None = None,
     ) -> None:
         assert self.agent is not None
@@ -1711,9 +1607,9 @@ class TldrBot:
                 picture=picture, on_approval=on_approval, on_status=live.show,
             )
         except AgentError as e:
-            log.error("/ask with %s failed: %s", model, e)
+            log.error("Asking %s failed: %s", model, e)
             if e.report:
-                log.error("/ask report:\n%s", e.report)
+                log.error("Report:\n%s", e.report)
             reply = _ask_error_reply(e, model)
             await self._finish(msg, live, f"{reply}\n\n{e.report}" if e.report else reply)
             await self._send_notices(msg, e.notices)
@@ -1730,18 +1626,6 @@ class TldrBot:
         """Post the agent's notices in a message of their own, without Markdown, which would eat characters of a sign-in link."""
         if notices:
             await self.reply(msg, "\n\n".join(notices), conversation=True)
-
-    async def _answer_prompt(self, msg: GroupMessage, prompt: str, model: str) -> None:
-        await self.signal.set_typing(msg.group_id, True)
-        try:
-            answer = await self.llm.prompt(prompt, model, context=self._reply_context(msg))
-        except LLMError as e:
-            log.error("LLM request failed: %s", e)
-            await self.reply(msg, f"Sorry, I couldn't get a response from {model} right now.")
-            return
-        finally:
-            await self.signal.set_typing(msg.group_id, False)
-        await self.reply(msg, answer, markdown=True)
 
     async def _summarize(self, msg: GroupMessage, command: TldrCommand, model: str) -> None:
         max_count = self.cfg.max_count

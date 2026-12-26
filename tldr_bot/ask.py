@@ -1,4 +1,5 @@
-"""Mentions and /ask: answer with the agent in agent/ (see its src/server.ts).
+"""Messages for the bot: mentions, replies to it, and /ask or /prompt. The agent in agent/ answers them all
+(see its src/server.ts).
 
 The agent only ever gets the message addressed to the bot, its sender's display name, the message
 it replies to (if any) and a model slug, never other messages of the group. It runs in its own
@@ -15,38 +16,38 @@ from typing import Literal
 
 import httpx
 
-from .llm import ReplyContext, redact
+from .llm import redact
 
-ASK_RE = re.compile(r"^\s*/ask(?:\s+(.*?))?\s*$", re.IGNORECASE | re.DOTALL)
+ASK_RE = re.compile(r"^\s*/(?:ask|prompt)(?:\s+(.*?))?\s*$", re.IGNORECASE | re.DOTALL)
 
 # The model slugs the agent accepts (agent/src/agent.ts), so a stranger one is never picked.
 MODEL_SLUG_RE = re.compile(r"[A-Za-z0-9._:/-]{1,100}")
-MAX_QUESTION_CHARS = 1000
-# Questions answered at once, across all groups. Research takes many model calls.
-MAX_PARALLEL_ASKS = 1
 # The agent gives up after 600 s; this leaves it time to say so.
 ASK_TIMEOUT = 610.0
 MAX_SOURCES = 5
 # How long the agent may hold a request for its next message. It answers after 25 s at the latest.
 OUTBOX_TIMEOUT = 40.0
-# The longest message to the bot that the agent gets. Longer than a /ask, so keys and sign-in addresses fit.
-MAX_MENTION_CHARS = 4000
-# Mentions waiting for their turn, the one being answered included.
-MAX_PENDING_MENTIONS = 5
+# The longest message that the agent gets. Keys and sign-in addresses have to fit.
+MAX_MESSAGE_CHARS = 16_000
+# Messages answered at the same time. Only there so that a flood of them can't use up everything.
+MAX_PENDING = 15
 
 
 @dataclass(frozen=True)
-class AskCommand:
-    text: str | None = None  # everything after /ask, possibly starting with a model slug; None shows the usage
+class ReplyContext:
+    """The message that one for the bot replies to, as the agent gets it. Never its author. Has text, a picture or both."""
+    text: str  # its text, with mentions shown as @Name
+    raw: str  # its text as its sender wrote it, mentions still placeholders
+    picture: str | None = None  # what the vision model read in its pictures, on one line
 
 
-def parse_ask_command(text: str) -> AskCommand | None:
-    """Parse "/ask [slug] <question>". Returns None for other commands.
+def parse_ask_command(text: str) -> str | None:
+    """What follows /ask or /prompt, which do the same as a mention. Empty for the command alone, None for other messages.
 
-    Whether the first word is a slug depends on the model list, see split_model.
+    It can start with a model slug, see split_model.
     """
     m = ASK_RE.match(text)
-    return AskCommand(text=m[1] or None) if m else None
+    return (m[1] or "") if m else None
 
 
 def split_model(text: str, slugs: Sequence[str]) -> tuple[str | None, str]:

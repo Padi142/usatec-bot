@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AskError, type Ask, type AskOptions, type AskRequest, type AskResponse } from "../src/agent.js";
 import { APPROVAL_TIMEOUT_MS, createApprovals } from "../src/approvals.js";
 import { Store } from "../src/store.js";
-import { createTasks, MAX_JOBS, MAX_SCHEDULES, POLL_MS, type Message } from "../src/tasks.js";
+import { createTasks, MAX_JOBS, MAX_SCHEDULES, PARALLEL_JOBS, POLL_MS, type Message } from "../src/tasks.js";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -154,19 +154,21 @@ describe("reminders", () => {
 });
 
 describe("jobs", () => {
-  it("run one at a time in the background, and post their results", async () => {
+  it("run side by side in the background, up to a limit, and post their results", async () => {
     const bot = boot(path);
     await bot.job("first");
-    await bot.job("second");
-    expect(await bot.drain()).toEqual(["🛠️ Background job J1 for Bob: first", "🛠️ Background job J2 for Bob: second"]);
-    expect(bot.runs.map(({ request }) => request)).toEqual([{ question: "Do first", sender: "Bob" }]);
+    for (let i = 1; i <= PARALLEL_JOBS; i++) await bot.job("more");
+    expect((await bot.drain())[0]).toBe("🛠️ Background job J1 for Bob: first");
+    expect(bot.runs).toHaveLength(PARALLEL_JOBS);
+    expect(bot.runs[0]?.request).toEqual({ question: "Do first", sender: "Bob" });
     expect(bot.runs[0]?.options?.background).toBe(true);
     bot.runs[0]?.finish({ sources: [{ title: "A", url: "https://a.example/" }], images: ["SlBFRw=="], notices: ["🧠 Remembered: x"] });
     await vi.advanceTimersByTimeAsync(0);
     const result = await bot.poll();
     expect(result).toMatchObject({ markdown: true, images: ["SlBFRw=="], text: "✅ J1 for Bob: first\n\nResult\n\nSources:\n- https://a.example/" });
     expect(await bot.poll({ sent: result?.id ?? "" })).toMatchObject({ markdown: false, text: "🧠 Remembered: x" });
-    expect(bot.runs).toHaveLength(2);
+    // The one that waited took its place.
+    expect(bot.runs).toHaveLength(PARALLEL_JOBS + 1);
   });
 
   it("that fail say why, and what they did before", async () => {
@@ -180,27 +182,28 @@ describe("jobs", () => {
 
   it("don't run again after a restart cut them off, but queued ones start", async () => {
     const before = boot(path);
-    await before.job("first");
-    await before.job("second");
+    for (let i = 1; i <= PARALLEL_JOBS; i++) await before.job(`running ${i}`);
+    await before.job("queued");
     await before.drain();
     before.store.close();
     const after = boot(path);
-    expect(after.runs.map(({ request }) => request.question)).toEqual(["Do second"]);
-    expect(await after.drain()).toEqual([expect.stringContaining("A restart interrupted J1 for Bob: first")]);
+    expect(after.runs.map(({ request }) => request.question)).toEqual(["Do queued"]);
+    const posts = await after.drain();
+    expect(posts).toHaveLength(PARALLEL_JOBS);
+    expect(posts[0]).toContain("A restart interrupted J1 for Bob: running 1");
     // So "try it again" works.
-    expect(after.store.recentTurns()).toEqual([{ sender: "Bob", question: "[background job] Do first", answer: expect.stringContaining("interrupted") }]);
+    expect(after.store.recentTurns()[0]).toEqual({ sender: "Bob", question: "[background job] Do running 1", answer: expect.stringContaining("interrupted") });
   });
 
-  it("stop when cancelled, without a result, and the next one starts", async () => {
+  it("stop when cancelled, without a result and without stopping the others", async () => {
     const bot = boot(path);
     await bot.job("first");
     await bot.job("second");
     await bot.drain();
     await bot.cancel("J1");
     await vi.advanceTimersByTimeAsync(0);
-    expect(bot.runs[0]?.options?.signal?.aborted).toBe(true);
+    expect(bot.runs.map((run) => run.options?.signal?.aborted)).toEqual([true, false]);
     expect(await bot.drain()).toEqual(["🚫 Bob cancelled J1: first"]);
-    expect(bot.runs).toHaveLength(2);
   });
 
   it("have a limit in number", async () => {
@@ -234,7 +237,7 @@ describe("jobs", () => {
 describe("scheduled prompts", () => {
   it("start a job each time", async () => {
     const bot = boot(path);
-    expect(await bot.schedule("0 * * * *")).toMatchObject({ error: expect.stringContaining("too often") });
+    expect(await bot.schedule("*/30 * * * *")).toMatchObject({ error: expect.stringContaining("too often") });
     await bot.schedule("0 8 * * *");
     await bot.drain();
     vi.setSystemTime(new Date("2026-12-19T07:00:00Z"));

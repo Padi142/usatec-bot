@@ -24,13 +24,13 @@ export const TOTAL_TIMEOUT_MS = 600_000;
 /** The same for a background job. */
 export const JOB_TIMEOUT_MS = 900_000;
 /**
- * Model calls at the same time, for all questions and jobs. The API key allows 4, and the bot needs
- * the rest for reactions and /tldr, so a job shares the questions' two instead of adding a third.
+ * Model calls at the same time, for all questions and jobs. The API key allows 4, and one is left for reactions
+ * and /tldr. Each call is short, so more questions than this still move along side by side.
  */
-export const MAX_MODEL_CALLS = 2;
+export const MAX_MODEL_CALLS = 3;
 /** With this little time left, the next model call gets no tools and has to answer. */
 export const ANSWER_TIME_MS = 90_000;
-export const MAX_QUESTION_CHARS = 8_000;
+export const MAX_QUESTION_CHARS = 32_000;
 /** Per field of a quote. The bot sends at most 2000 characters, and JavaScript counts an emoji as two. */
 export const MAX_QUOTE_CHARS = 4_000;
 export const MAX_SOURCES = 2;

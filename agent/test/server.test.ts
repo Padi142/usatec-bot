@@ -27,7 +27,7 @@ describe("AskRequest", () => {
     { question: "" },
     { question: "   " },
     { question: 42 },
-    { question: "x".repeat(8001) },
+    { question: "x".repeat(32_001) },
     { question: "q", quote: "Pepa" },
     { question: "q", quote: { text: "x".repeat(4001) } },
     { question: "q", quote: { author: "Pepa" } },
@@ -136,7 +136,7 @@ describe("handler", () => {
     // The bot's limits, see MAX_BODY_BYTES.
     const worst = (n: number) => "\u0001".repeat(n);
     const body = JSON.stringify({
-      question: worst(4000), sender: worst(200), picture: worst(1000), quote: { text: worst(1000), raw: worst(2000), picture: worst(1000) },
+      question: worst(16_000), sender: worst(200), picture: worst(1000), quote: { text: worst(1000), raw: worst(2000), picture: worst(1000) },
     });
     expect(Buffer.byteLength(body)).toBeGreaterThan(32 * 1024);
     expect((await post(url, body)).status).toBe(200);

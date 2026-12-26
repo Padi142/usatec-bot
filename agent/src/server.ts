@@ -1,5 +1,5 @@
 /**
- * The agent behind mentions and /ask, for the bot on the compose network only.
+ * The agent that answers messages for the bot, for the bot on the compose network only.
  *
  *   POST /ask {question, group?, sender?, picture?, quote?: {text?, raw?, picture?}, model?}
  *     -> 200 with one JSON object per line, as things happen:
@@ -34,13 +34,13 @@ import { Store } from "./store.js";
 import { createTasks, Outcome, type Tasks } from "./tasks.js";
 
 /**
- * The bot sends at most 9300 characters: a 4000-character question, a name of 200, a group id of
+ * The bot sends at most 21,300 characters: a 16,000-character question, a name of 200, a group id of
  * 100, a picture of 1000, and a quote of 2000 in raw and 2000 in text and picture together. JSON takes at most
- * 6 bytes for one (\u0001), so under 64 KB.
+ * 6 bytes for one (\u0001), so under 128 KB.
  */
-export const MAX_BODY_BYTES = 64 * 1024;
-/** Questions answered at once. The bot has its own limits too; this caps anything else on the network. */
-export const MAX_CONCURRENT = 2;
+export const MAX_BODY_BYTES = 128 * 1024;
+/** Questions answered at once. Only there so that a runaway loop can't use up everything. */
+export const MAX_CONCURRENT = 20;
 
 function send(res: http.ServerResponse, status: number, body: object): void {
   res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));

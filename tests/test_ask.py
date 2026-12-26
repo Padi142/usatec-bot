@@ -11,13 +11,13 @@ from tldr_bot.ask import (
     AgentClient,
     AgentError,
     AskAnswer,
-    AskCommand,
+    ReplyContext,
     Source,
     format_answer,
     parse_ask_command,
     split_model,
 )
-from tldr_bot.llm import STATUS_URL, LLMClient, LLMError, ModelInfo, ReplyContext, redact
+from tldr_bot.llm import STATUS_URL, LLMClient, LLMError, ModelInfo, redact
 from tldr_bot.sticker_pack import account_uuid
 from tldr_bot.store import ChatMessage, MessageStore
 
@@ -72,28 +72,16 @@ def ask_bot(**kwargs):
     return bot
 
 
-def count_model_lookups(bot):
-    """Count the bot's /models requests."""
-    calls = []
-    original = bot.llm.available_models
-
-    async def available_models():
-        calls.append(1)
-        return await original()
-
-    bot.llm.available_models = available_models
-    return calls
-
-
 # --- parsing --------------------------------------------------------------------
 
 @pytest.mark.parametrize("text, expected", [
-    ("/ask", AskCommand()),
-    ("/ask   ", AskCommand()),
-    ("/ask what is new?", AskCommand("what is new?")),
-    ("  /ask  glm-5.3 what\nis new? ", AskCommand("glm-5.3 what\nis new?")),
+    ("/ask", ""),
+    ("/prompt   ", ""),
+    ("/ask what is new?", "what is new?"),
+    ("  /PROMPT  glm-5.3 what\nis new? ", "glm-5.3 what\nis new?"),
     ("/asking questions", None),
-    ("ask what", None),
+    ("/promptx hi", None),
+    ("hello /ask what", None),
 ])
 def test_parse_ask_command(text, expected):
     assert parse_ask_command(text) == expected
@@ -273,9 +261,9 @@ async def test_ask_uses_the_default_model_without_the_model_list():
 
 
 @pytest.mark.parametrize("agent, text, expected", [
-    (None, "/ask q", "isn't set up"),
-    (FakeAgent(), "/ask", "Usage: /ask"),
-    (FakeAgent(), "/ask " + "x" * 1001, "too long"),
+    (None, "/ask q", "AGENT_URL is missing"),
+    (FakeAgent(), "/ask", "just mention me: @Ušatec"),
+    (FakeAgent(), "/ask " + "x" * 16_001, "too long"),
     (FakeAgent(AgentError("unavailable", "refused")), "/ask q", "can't answer right now"),
     (FakeAgent(AgentError("tools_unsupported", "400")), "/ask glm-5.3 q?", "glm-5.3 can't use tools, try another model."),
     (FakeAgent(AgentError("timeout", "slow")), "/ask q", "took too long"),
@@ -293,7 +281,7 @@ async def test_ask_as_a_reply_passes_on_the_replied_message():
     bot.store.set_picture(GROUP, "uuid-bob", 5, "A receipt for 420 Kč.")
     await send_reply(bot, "/ask is that a lot?", 6, quote("", 5))
     # Not stored, like the bot's own replies. The question limit is only for what was typed.
-    long_question = "x" * ask_module.MAX_QUESTION_CHARS
+    long_question = "x" * ask_module.MAX_MESSAGE_CHARS
     long_quote = "y " * 990 + "https://example.com/" + "p" * 100
     await send_reply(bot, f"/ask {long_question}", 7, quote(long_quote, 10_001, uuid="uuid-bot"))
     assert bot.agent.questions == [("is that a lot?", "agentic"), (long_question, "agentic")]
@@ -330,69 +318,27 @@ async def test_ask_times_out(monkeypatch):
     assert typing == [True, False]
 
 
-async def test_ask_has_no_per_sender_cooldown():
-    bot = ask_bot()
-    await send_command(bot, "/ask one", 1)
-    await send_command(bot, "/ask two", 2)
-    assert [q for q, _ in bot.agent.questions] == ["one", "two"]
-
-
-async def test_ask_answers_one_question_at_a_time():
-    bot = ask_bot()
+async def test_every_way_to_ask_is_the_same_and_they_run_side_by_side():
+    bot = mention_bot()
     bot.agent.gate = asyncio.Event()
-    bot.handle(envelope(group_data("/ask first", ts=1)))
+    bob = {"start": 11, "length": 1, "uuid": "uuid-bob", "name": "Bob"}
+    bot.handle(envelope(group_data("/ask who is \ufffc?", ts=1, mentions=[{**bob, "start": 12}])))
+    bot.handle(envelope(group_data("/prompt write a poem", ts=2)))
+    bot.handle(envelope(group_data("\ufffc deepseek is down?", ts=3, mentions=[bot_mention()])))
     await asyncio.sleep(0.01)
-    bot.handle(envelope(group_data("/ask second", ts=2), name="Bob", uuid="uuid-bob"))
-    await asyncio.sleep(0.01)
-    assert "researching another question" in bot.signal.sent[-1][1]
+    assert [text for _, text, _ in bot.signal.sent] == ["💭 Thinking…"] * 3
+    assert set(bot.agent.questions) == {
+        ("who is @Bob?", "agentic"), ("write a poem", "agentic"), ("@Ušatec deepseek is down?", "agentic"),
+    }
     bot.agent.gate.set()
-    for task in list(bot._tasks):
-        await task
-    assert [q for q, _ in bot.agent.questions] == ["first"]
+    await finish_tasks(bot)
 
 
-async def test_ask_shares_the_per_model_guard():
+async def test_a_command_alone_is_about_the_message_it_replies_to():
     bot = ask_bot()
-    bot._busy_models.add("agentic")  # a /tldr or /prompt running on it
-    assert "still working on another request with agentic" in await send_command(bot, "/ask q", 1)
-    bot._busy_models.clear()
-    assert "Python 3.15" in await send_command(bot, "/ask q", 2)
-
-
-async def test_a_busy_bot_or_model_costs_no_model_lookup():
-    bot = ask_bot()
-    lookups = count_model_lookups(bot)
-    bot._asks_running = 1
-    assert "researching another question" in await send_command(bot, "/ask glm-5.3 q?", 1)
-    bot._asks_running = 0
-    bot._busy_models.add("glm-5.3")
-    assert "still working on another request with glm-5.3" in await send_command(bot, "/ask GLM-5.3 q?", 2)
-    bot._busy_models = {"agentic"}
-    assert "still working on another request with agentic" in await send_command(bot, "/ask q?", 3)
-    assert lookups == [] and bot.agent.questions == []
-
-
-async def test_a_model_that_gets_busy_during_the_lookup_is_reported():
-    bot = ask_bot()
-    lookup = asyncio.Event()
-    available_models = bot.llm.available_models
-
-    async def slow_models():
-        await lookup.wait()
-        return await available_models()
-
-    bot.llm.available_models = slow_models
-    # "python" might be a model, so this waits for the lookup, which finds it isn't.
-    bot.handle(envelope(group_data("/ask python news?", ts=1)))
-    await asyncio.sleep(0.01)
-    bot._busy_models.add("agentic")  # a /tldr or /prompt starts on it meanwhile
-    lookup.set()
-    for task in list(bot._tasks):
-        await task
-    assert "still working on another request with agentic" in bot.signal.sent[-1][1]
-    assert bot.agent.questions == [] and bot._asks_running == 0
-    bot._busy_models.clear()
-    assert "Python 3.15" in await send_command(bot, "/ask python news?", 2)
+    await send_reply(bot, "/ask", 6, quote("The moon is cheese", 5))
+    assert bot.agent.questions == [("@Ušatec", "agentic")]
+    assert bot.agent.contexts == [ReplyContext("The moon is cheese", "The moon is cheese")]
 
 
 async def test_the_deadline_covers_the_model_lookup(monkeypatch):
@@ -499,17 +445,17 @@ async def test_a_mention_by_number_works_without_the_own_uuid():
     assert bot.agent.questions == [("@Ušatec hi", "agentic")]
 
 
-async def test_mentions_wait_for_their_turn_up_to_a_limit():
+async def test_only_a_flood_of_messages_is_turned_away():
     bot = mention_bot()
     bot.agent.gate = asyncio.Event()
-    for ts in range(1, ask_module.MAX_PENDING_MENTIONS + 2):
+    for ts in range(1, ask_module.MAX_PENDING + 2):
         bot.handle(envelope(group_data(f"\ufffc {ts}", ts=ts, mentions=[bot_mention()])))
     await asyncio.sleep(0.01)
-    assert [q for q, _ in bot.agent.questions] == ["@Ušatec 1"]
-    assert "too many messages" in bot.signal.sent[-1][1]
+    assert len(bot.agent.questions) == ask_module.MAX_PENDING
+    assert sum("already working on" in text for _, text, _ in bot.signal.sent) == 1
     bot.agent.gate.set()
     await finish_tasks(bot)
-    assert [q for q, _ in bot.agent.questions] == [f"@Ušatec {i}" for i in range(1, ask_module.MAX_PENDING_MENTIONS + 1)]
+    assert bot._pending_questions == 0
 
 
 @pytest.mark.parametrize("emoji, approved", [("👍🏽", True), ("👎", False)])
@@ -659,17 +605,6 @@ async def test_an_answer_survives_a_failed_status_message():
 
     bot.signal.send_group = flaky
     assert await ask_by_mention(bot) == [(ANSWER, None)]
-
-
-async def test_a_waiting_mention_says_so():
-    bot = mention_bot()
-    bot.agent.gate = asyncio.Event()
-    for ts in (1, 2):
-        bot.handle(envelope(group_data("\ufffc hi", ts=ts, mentions=[bot_mention()])))
-    await asyncio.sleep(0.01)
-    assert [text for _, text, _ in bot.signal.sent] == ["💭 Thinking…", "⏳ Finishing something else first…"]
-    bot.agent.gate.set()
-    await finish_tasks(bot)
 
 
 # --- replies to the bot ---------------------------------------------------------

@@ -147,8 +147,13 @@ const until = <T>(work: Promise<T>, signal: AbortSignal | undefined) =>
   ]);
 
 export function createRepoServers(machines: Machines) {
-  // Two calls must not both start a server that stopped.
-  const inTurn = createQueue();
+  // Two calls must not both start a server that stopped. Other servers don't have to wait for that.
+  const queues = new Map<string, ReturnType<typeof createQueue>>();
+  const queueFor = (repo: string) => {
+    const queue = queues.get(repo) ?? createQueue();
+    queues.set(repo, queue);
+    return queue;
+  };
 
   /** Start the server on a machine that has it installed, and read its tools. */
   async function launch(machine: Machine, spec: RepoSpec, signal: AbortSignal | undefined): Promise<{ server: RepoServer; tools: McpTool[] }> {
@@ -198,7 +203,7 @@ export function createRepoServers(machines: Machines) {
     input: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<{ text: string; failed: boolean }> {
-    const { machine, server } = await inTurn(async () => {
+    const { machine, server } = await queueFor(find().repo)(async () => {
       const current = find();
       const opened = await until(machines.open(current.machine), signal);
       if (opened !== null && (await opened.isRunning(current.pid))) return { machine: opened, server: current };

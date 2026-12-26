@@ -4,7 +4,7 @@ import { createEgressProxy, type EgressOptions, type EgressProxy } from "./egres
 
 export const LIMITS = {
   /** Each one is a browser of its own, at roughly 200 to 400 MB. */
-  sessions: 2,
+  sessions: 4,
   pagesPerSession: 4,
   bytesPerSession: 150 * 1024 * 1024,
   /** Longer than people have to confirm something. */

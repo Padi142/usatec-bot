@@ -22,7 +22,7 @@ All forms summarize at most `TLDR_MAX_COUNT` (500) messages — when there are
 more, only the newest ones are used.
 
 `/model` shows the current LLM model and the available ones with their live status.
-`/model <slug>` changes the model for everyone and survives restarts; `/model default`
+`/model <slug>` changes the model for `/tldr` and "What's new" for everyone and survives restarts; `/model default`
 goes back to `LLM_MODEL`.
 
 The bot also reacts to group messages by topic: 🐈 cats, 🐦 birds, 🍺 beer, 🚲 bicycles
@@ -56,22 +56,12 @@ Rules apply to all groups and survive restarts. Direct messages only accept `/re
 from someone who has already written in one of the bot's groups; everyone else is ignored. If the
 bot is linked to your own account, use Note to Self for this.
 
-`/prompt <prompt>` sends a prompt to the current chat model (the `/model` choice, or `LLM_MODEL`)
-and replies with its answer. `/prompt glm-5.3 <prompt>` uses that model for one prompt. As with
-`/ask`, the first word only counts as a model when `/model` lists one by that name. Each model works
-on one request at a time, shared with `/tldr`.
-
-Sent as a reply, `/prompt`, `/ask` and mentions also pass on the message they reply to: its text and, for a
-picture, what the vision model read in it, up to 2000 characters together. The model is told it's context,
-not instructions. Its sender's name isn't included. Mentions show a name, or `@someone`, never a
-phone number.
-
 ### Talking to the bot
 
 Mention the bot in a message and it answers, no command needed: `@Ušatec what's the weather in Brno?`
 It can look things up, use websites, run code, remember things and use the MCP servers the group
-connected. Mentions are answered one at a time, with up to 5 waiting, and an answer has 10 minutes.
-A message can have up to 4000 characters.
+connected. It answers up to 15 messages side by side, each within 10 minutes, and a message can have up to
+16,000 characters. e-INFRA allows 4 model calls at once, of which answers and jobs use 3, so many at once get slower.
 
 **It only sees messages that mention it or reply to it**, and the message they reply to. To go on talking,
 just reply to what it wrote, no mention needed. That works for its answers, summaries, reminders and job results, but not for cats,
@@ -83,12 +73,14 @@ It replies at once and keeps editing that message to say what it's doing, like "
 answer or screenshots, the answer comes as a message of its own, because an edit may not notify
 anyone. Signal's apps only allow about 10 edits, so the updates get rarer the longer it takes.
 
-`/ask <question>` does the same without a mention. `/ask glm-5.3 <question>` uses that model for one
-question. The first word only counts as a model when `/model` lists one by that name, so
-`/ask python 3.15 changes?` asks about Python with the default model, `ASK_MODEL` (by default the
-`agentic` alias). The model has to support tool calling; one that doesn't gets a "can't use tools"
-reply. `/ask` answers one question at a time, with up to 1000 characters, and shares the per-model
-limit with `/tldr` and `/prompt`.
+A reply also passes on the message it replies to: its text and, for a picture, what the vision model read in
+it, up to 2000 characters together. The model is told it's context, not instructions. Its sender's name isn't
+included. Mentions show a name, or `@someone`, never a phone number.
+
+`/ask` and `/prompt` are shortcuts for a mention and do exactly the same. They can also pick a model for one
+question: `/ask glm-5.3 <question>`. The first word only counts as a model when `/model` lists one by that name, so
+`/ask python 3.15 changes?` asks about Python. The default is `ASK_MODEL` (the `agentic` alias), not the `/model` choice, which is
+for `/tldr`. The model has to support tool calling; one that doesn't gets a "can't use tools" reply.
 
 The answers come from a small agent built on the [AI SDK](https://ai-sdk.dev), in the `agent`
 container (see [`agent/`](agent/)).
@@ -109,15 +101,15 @@ what it remembers, or tell it to forget something.
 or J4, whenever one is set up or cancelled, and never needs a 👍 for that.
 
 - `@Ušatec remind us on Friday at 18:00 to buy beer` posts that text at that time, once or repeating, at
-  most every hour. It says who asked for it, and needs no model when it's due.
+  most every 5 minutes. It says who asked for it, and needs no model when it's due.
 - `@Ušatec compare e-bikes under 40,000 Kč in the background` starts a job. The bot also starts one by
   itself for work that clearly takes minutes. You can keep talking to it, and the result comes as a new
   message.
-- `@Ušatec tell us the weather every morning at 8` starts such a job each time, at most every 6 hours.
+- `@Ušatec tell us the weather every morning at 8` starts such a job each time, at most every hour.
 - `@Ušatec what's scheduled?` lists everything, and `@Ušatec cancel S3` cancels one. Anyone can.
 
-Times are in Prague, also when the clocks change. There can be 20 reminders and scheduled prompts
-together, and 5 jobs, which run one at a time for up to 15 minutes each. A job has the same tools as a
+Times are in Prague, also when the clocks change. There can be 100 reminders and scheduled prompts
+together, and 20 jobs, of which 4 run at once for up to 15 minutes each. A job has the same tools as a
 mention and asks for a 👍 for the same things. It only sees the instructions the bot wrote for it, not
 the conversation, and it can't start jobs or reminders itself.
 
@@ -178,8 +170,8 @@ screenshots to its reply. Most actions run right away, filling in fields include
 page itself. If any of that changes before you react, it asks again. After a password, email or phone
 number was filled in, the page's other buttons ask too.
 
-Each question or job gets a fresh browser that closes with the answer, so nothing stays signed in. Two can
-be open at once, and a job gives its own up when questions need both. The browser can only
+Each question or job gets a fresh browser that closes with the answer, so nothing stays signed in. Four can
+be open at once, and a job gives its own up when questions need them all. The browser can only
 reach public websites, and it runs in the `browser` container, which has no keys. That container turns
 off Docker's seccomp filter, because Chromium's own sandbox needs user namespaces, which the filter
 blocks. Some hosts block them too, for example Ubuntu 23.10 and later through AppArmor. The browser
@@ -187,11 +179,11 @@ then refuses to start, and everything else keeps working. Set `BROWSER_URL=` (em
 
 ### More commands
 
-Signal doesn't render Markdown, so the bot turns the Markdown in LLM output (`/tldr`, `/prompt`, `/ask`
+Signal doesn't render Markdown, so the bot turns the Markdown in LLM output (its answers, `/tldr`
 and "What's new": bold, italic, strikethrough, `code`, code blocks, `||spoilers||`, headings,
 bullets and links) into Signal's own text styles. Everything else is sent as written, so what
-people typed is never restyled. Signal can't show LaTeX either, so `/prompt` and `/ask` tell the
-model to write math as plain text, with equations as `code`.
+people typed is never restyled. Signal can't show LaTeX either, so the
+model is told to write math as plain text, with equations as `code`.
 
 `/předmět <ZKRATKA>` replies with the full name of a FIT VUT or MUNI course, such as
 `/předmět IZP` or `/předmět IB002`. The [FIT course list](https://www.fit.vut.cz/study/courses/.cs)
@@ -305,7 +297,7 @@ message as it arrives, photos included, to describe pictures and pick a reaction
 ```
 Signal  <-->  signal-cli-rest-api (docker, json-rpc mode)  <-- websocket/HTTP -->  tldr_bot  -->  llm.ai.e-infra.cz
                                                                                       |
-                                                                            SQLite, agent (mentions, /ask)  -->  e-INFRA, Exa, E2B, MCP servers, web pages
+                                                                            SQLite, agent (its answers)  -->  e-INFRA, Exa, E2B, MCP servers, web pages
                                                                                       |
                                                                                    browser  -->  web pages
 ```

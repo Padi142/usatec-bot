@@ -42,7 +42,7 @@ export function parseWhen({ at, inMinutes, cron }: WhenInput, minGapMs: number, 
   // In UTC, where no clock change makes a gap look an hour shorter.
   const runs = attempt(() => repeating(expression, "UTC").nextRuns(COMPARED_RUNS, new Date(now)));
   if (runs.some((run, i) => i > 0 && run.getTime() - (runs[i - 1]?.getTime() ?? 0) < minGapMs)) {
-    throw new WhenError(`That repeats too often. The shortest gap allowed is ${minGapMs / 3_600_000} h`);
+    throw new WhenError(`That repeats too often. The shortest gap allowed is ${minGapMs / 60_000} minutes`);
   }
   const next = nextRun(expression, now);
   if (next === null) throw new WhenError("That never happens");

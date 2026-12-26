@@ -60,7 +60,7 @@ services:
       - agent
     restart: unless-stopped
 
-  # The /ask agent. It gets only what it needs: the LLM endpoint and the Exa and E2B keys, no Signal
+  # The agent that answers messages for the bot. It gets only what it needs: the LLM endpoint and the Exa and E2B keys, no Signal
   # volume and no other secrets. The bot sends it the message addressed to it and the sender's name.
   # Its volume holds what it remembers, reminders, background jobs and the credentials of the MCP servers people connected.
   agent:
@@ -101,8 +101,8 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    # Two browsers at 200 to 400 MB each, with room for heavy pages.
-    mem_limit: 1536m
+    # Four browsers at 200 to 400 MB each, with room for heavy pages. Only used while pages are open.
+    mem_limit: 2560m
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://localhost:8788/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
       interval: 30s

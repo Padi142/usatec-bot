@@ -12,7 +12,7 @@ import { chromium } from "playwright-core";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { act } from "../src/browser/actions.js";
 import type { Action, ActResponse } from "../src/browser/protocol.js";
-import { createBrowserSessions } from "../src/browser/sessions.js";
+import { createBrowserSessions, LIMITS } from "../src/browser/sessions.js";
 
 const executablePath = process.env["BROWSER_EXECUTABLE"]?.trim() || undefined;
 const hasBrowser = await chromium.launch({ ...(executablePath ? { executablePath } : {}), chromiumSandbox: true }).then(
@@ -257,12 +257,14 @@ describe.skipIf(!hasBrowser)("browser", { timeout: 30_000 }, () => {
   });
 
   it("gives a background job's browser to a question that needs it, and never the other way round", async () => {
-    const [job, first, second, later] = [start(true), start(), start(), start(true)];
+    const [job, first, last, later] = [start(true), start(), start(), start(true)];
+    const others = Array.from({ length: LIMITS.sessions - 2 }, () => start());
     const url = "http://shop.test/next";
     await job.open(url);
     await first.open(url);
+    for (const other of others) await other.open(url);
     await job.open(url); // Used last, but it still has to go.
-    expect(await second.open(url)).toHaveProperty("page");
+    expect(await last.open(url)).toHaveProperty("page");
     expect(await job.run({ type: "read", offset: 0 })).toEqual({ error: expect.stringContaining("No page is open") });
     expect(await later.open(url)).toEqual({ error: expect.stringContaining("Other questions are using the browser") });
     expect(await first.run({ type: "read", offset: 0 })).toHaveProperty("page");
