@@ -49,7 +49,7 @@ export type Message = {
   group: string;
   text: string;
   markdown: boolean;
-  /** JPEG pictures in base64. */
+  /** Pictures in base64. */
   images: string[];
   /** Set when the group has to confirm what text says. */
   approval?: string;

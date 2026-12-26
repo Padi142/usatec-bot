@@ -12,6 +12,7 @@ function fakeSandbox(run: Partial<Awaited<ReturnType<Runner["runCode"]>>> = {}) 
       ran.push(`${language}: ${code}`);
       return { logs: { stdout: [], stderr: [] }, results: [], ...run };
     },
+    files: { read: async () => new Uint8Array() },
     setTimeout: async () => undefined,
     kill: async () => killed++,
   };

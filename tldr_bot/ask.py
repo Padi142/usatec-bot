@@ -77,7 +77,7 @@ class AskAnswer:
     model: str
     # Lines to send exactly as they are, like sign-in links.
     notices: tuple[str, ...] = ()
-    # JPEG screenshots.
+    # Pictures and screenshots, in any format.
     images: tuple[bytes, ...] = ()
 
 
@@ -88,7 +88,7 @@ class OutboxMessage:
     group_id: str
     text: str
     markdown: bool
-    images: tuple[bytes, ...] = ()  # JPEG
+    images: tuple[bytes, ...] = ()  # in any format
     approval_id: str | None = None  # set when the group has to confirm what text says
 
 

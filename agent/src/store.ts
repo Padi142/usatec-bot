@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS outbox (
   group_id TEXT NOT NULL,
   text     TEXT NOT NULL,
   markdown INTEGER NOT NULL,
-  images   TEXT NOT NULL -- a JSON array of JPEG pictures in base64
+  images   TEXT NOT NULL -- a JSON array of pictures in base64
 );
 `;
 

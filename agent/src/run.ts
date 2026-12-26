@@ -10,7 +10,7 @@ export type Run = {
   approve: (action: string) => Promise<boolean>;
   /** Lines the bot adds to its reply exactly as they are, like sign-in links the model would garble. */
   notices: string[];
-  /** JPEG pictures to attach to the reply. */
+  /** Pictures to attach to the reply. */
   images: Buffer[];
   /** Actions the group confirmed, for the saved conversation if the answer fails afterwards. */
   confirmed: string[];

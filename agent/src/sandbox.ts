@@ -22,6 +22,7 @@ export type Runner = {
     results: { text?: string | undefined }[];
     error?: { name: string; value: string; traceback: string } | undefined;
   }>;
+  files: { read(path: string, opts: { format: "bytes" }): Promise<Uint8Array> };
   /** Keep it for this long from now on. */
   setTimeout(ms: number): Promise<unknown>;
   kill(): Promise<unknown>;
@@ -69,7 +70,7 @@ export function runCodeTool(session: SandboxSession) {
       "Use it for calculations, data processing and checking how code behaves. Variables and files stay between calls. " +
       `Python has numpy, pandas and the usual data libraries, and pip works. A run has ${RUN_TIMEOUT_MS / 1000} s. ` +
       "Python runs in a Jupyter kernel that already has an event loop: use top-level await, never asyncio.run(). " +
-      "Print results: pictures and charts aren't returned.",
+      "Print results. To show a chart or picture, save it as a PNG file and use send_image.",
     inputSchema: z.object({
       language: z.enum(LANGUAGES).default("python"),
       code: z.string().min(1).max(20_000).describe("The code to run"),

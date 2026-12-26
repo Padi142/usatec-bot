@@ -1,6 +1,7 @@
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { APICallError, isStepCount, RetryError, ToolLoopAgent, type LanguageModel, type ModelMessage } from "ai";
 import { z } from "zod";
+import { sendImageTool } from "./images.js";
 import { patientFetch, type Policy } from "./net.js";
 import { BrowserSession, browserTools } from "./browser/tools.js";
 import { createQueue } from "./queue.js";
@@ -76,7 +77,7 @@ export type AskResponse = {
   model: string;
   /** Lines to add to the reply exactly as they are. */
   notices: string[];
-  /** JPEG pictures to attach to the reply, in base64. */
+  /** Pictures to attach to the reply, in base64. */
   images: string[];
 };
 
@@ -150,6 +151,7 @@ Get things done:
 - Do what they ask with your tools and see it through, instead of explaining how or asking whether to go on. Ask back only when a wrong guess would cost them something.
 - If one way fails, try another. If nothing works, say so in a sentence.
 - Use tools for what you aren't sure about or what may have changed, not for what you know well.${search ? "" : " There is no web search, only fetch."}${browser ? "\n- Use the browser only when fetch isn't enough: pages that need JavaScript, clicking or forms." : ""}${code ? "\n- Calculate and check code with run_code instead of guessing." : ""}
+- When a picture is what they want, attach it with send_image instead of linking it. The same goes for charts you make.
 - Remember lasting facts people tell you, without being asked.
 - When someone sends a key, token or password for you to use, save it with save_key right away and use it whenever it helps. That's what it's for, so don't refuse or lecture. Keys never go into remember.
 - When someone sends a link to an MCP server, set it up right away. Its docs say how.
@@ -300,6 +302,7 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
     const tools = {
       fetch: fetchTool(log, config.fetchPolicy, () => store.keys()),
       ...keyTools(store, run),
+      send_image: sendImageTool(run, sandbox, config.fetchPolicy),
       ...memoryTools(store, run),
       ...mcp.tools(run),
       ...(config.exaApiKey !== undefined ? { web_search: webSearchTool(config.exaApiKey, log) } : {}),

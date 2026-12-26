@@ -23,6 +23,8 @@ export function describeTool(name: string, rawInput: unknown): string | undefine
       return `💻 Running some ${short(language ?? "python")}`;
     case "browser_open":
       return `🧭 Opening ${site} in the browser`;
+    case "send_image":
+      return "🖼️ Getting a picture";
     case "browser_screenshot":
       return "📸 Taking a screenshot";
     case "browser_read":

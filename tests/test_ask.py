@@ -546,13 +546,13 @@ async def test_an_action_nobody_can_react_to_is_declined():
 
 
 async def test_screenshots_and_notices_come_with_the_answer():
-    bot = mention_bot(images=(b"JPEG",), notices=("🔑 sign in at https://a.example/?a_b_c=*1*",))
+    bot = mention_bot(images=(b"\xff\xd8\xffJPEG",), notices=("🔑 sign in at https://a.example/?a_b_c=*1*",))
     bot.handle(envelope(group_data("\ufffc connect it", ts=1, mentions=[bot_mention()])))
     await finish_tasks(bot)
     # An edit can't add pictures, so the answer is a message of its own.
     _, answer, done, notice = bot.signal.sent
     assert done[1] == "✅ Done, see below"
-    assert answer[2]["attachments"] == [("image/jpeg", b"JPEG")]
+    assert answer[2]["attachments"] == [("image/jpeg", b"\xff\xd8\xffJPEG")]
     # Markdown would eat the link's underscores and asterisks.
     assert notice[1].endswith("https://a.example/?a_b_c=*1*")
     assert notice[2]["markdown"] is False

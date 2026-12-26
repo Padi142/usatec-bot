@@ -135,6 +135,9 @@ delete one any time.
 reply says so. It can make any HTTP request, like curl, but only to public addresses on the default
 ports. That's checked at connect time and on every redirect, and it reads at most 2 MB.
 
+**Pictures.** The bot can attach pictures to its reply: ones from the web in their original quality, charts and files it
+made with code, and screenshots. Up to 10 per reply and 10 MB each. WebP and AVIF are converted to JPEG or PNG.
+
 **Code.** With `E2B_API_KEY` it runs Python, JavaScript or bash in an [E2B](https://e2b.dev) sandbox.
 Each question or job gets its own, started when it's first needed and killed when the answer is ready. The
 sandbox has internet access and no keys. A run has 10 minutes, and the model sees at most 4000

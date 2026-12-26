@@ -59,12 +59,12 @@ def fast_retries(monkeypatch):
 
 
 async def test_posts_messages_as_they_are_and_confirms_each():
-    result = OutboxMessage("post:2", GROUP, "✅ **done**", True, (b"JPEG",))
+    result = OutboxMessage("post:2", GROUP, "✅ **done**", True, (b"\xff\xd8\xffJPEG",))
     bot = outbox_bot(REMINDER, None, result)
     await deliver(bot)
     first, second = bot.signal.sent
     assert first[:2] == (GROUP, REMINDER.text) and first[2]["markdown"] is False
-    assert second[2] == {"attachments": [("image/jpeg", b"JPEG")], "markdown": True}
+    assert second[2] == {"attachments": [("image/jpeg", b"\xff\xd8\xffJPEG")], "markdown": True}
     assert bot.agent.outcomes == [{}, {"sent": "reminder:1:5"}, {}, {"sent": "post:2"}]
 
 
@@ -144,7 +144,7 @@ async def test_mentions_are_answered_while_the_outbox_is_down():
 
 async def test_client_reads_messages():
     bodies = []
-    message = {"id": "post:1", "group": GROUP, "text": "hi", "markdown": True, "images": [base64.b64encode(b"JPEG").decode()]}
+    message = {"id": "post:1", "group": GROUP, "text": "hi", "markdown": True, "images": [base64.b64encode(b"\xff\xd8\xffJPEG").decode()]}
     replies = [httpx.Response(200, json=message), httpx.Response(204), httpx.Response(200, json={"id": "x"}), httpx.Response(500)]
 
     def handler(request):
@@ -152,7 +152,7 @@ async def test_client_reads_messages():
         return replies.pop(0)
 
     agent = client(handler)
-    assert await agent.next_message() == OutboxMessage("post:1", GROUP, "hi", True, (b"JPEG",))
+    assert await agent.next_message() == OutboxMessage("post:1", GROUP, "hi", True, (b"\xff\xd8\xffJPEG",))
     assert await agent.next_message(sent="post:1") is None
     for _ in range(2):
         with pytest.raises(AgentError):

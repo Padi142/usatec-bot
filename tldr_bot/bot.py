@@ -34,6 +34,7 @@ from .features import (
 from .kachna import KachnaClient, KachnaError, format_kachna, parse_kachna_command
 from .live_reply import LiveReply
 from .llm import QUICK_TIMEOUT, LLMClient, LLMError, ModelInfo
+from .pictures import sendable_pictures
 from .reactions import (
     INSTRUCTIONS,
     MAX_DESCRIPTION_CHARS,
@@ -1572,7 +1573,7 @@ class TldrBot:
             return await self._ask_group(
                 group_id, message.approval_id, message.text, lambda text: self.signal.send_group(group_id, text),
             )
-        images = [("image/jpeg", image) for image in message.images]
+        images = await asyncio.to_thread(sendable_pictures, message.images)
         timestamp = await self.signal.send_group(
             group_id, message.text, attachments=images or None, markdown=message.markdown,
         )
@@ -1671,7 +1672,7 @@ class TldrBot:
             self._approvals = {k: v for k, v in self._approvals.items() if v not in asked}
         # The agent falls back to its default when a model is down or can't use tools.
         note = f"{model} didn't work, so I used {answer.model}" if answer.model != model else f"using {model}" if is_choice else None
-        images = [("image/jpeg", image) for image in answer.images]
+        images = await asyncio.to_thread(sendable_pictures, answer.images)
         await self._finish(msg, live, format_answer(answer, note), images or None)
         await self._send_notices(msg, answer.notices)
 
