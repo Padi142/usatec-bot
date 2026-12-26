@@ -1446,7 +1446,8 @@ class TldrBot:
             return
         self._pending_questions += 1
         live = self._live_reply(msg)
-        work = asyncio.create_task(self._work_on(msg, asked, question, live))
+        # Its name is how the agent knows the run.
+        work = asyncio.create_task(self._work_on(msg, asked, question, live), name=str(msg.timestamp))
         self._working[(msg.group_id, msg.timestamp)] = work
         live.on_sent = lambda timestamp: self._working.__setitem__((msg.group_id, timestamp), work)
         try:
@@ -1479,6 +1480,11 @@ class TldrBot:
             while len(self._question_pictures) > MAX_QUESTION_PICTURES:
                 del self._question_pictures[next(iter(self._question_pictures))]
         await self._answer_question(msg, question, model, live, picture, is_choice=model != self.agent_model)
+
+    def _run_replied_to(self, msg: GroupMessage) -> str | None:
+        """The run still going on whose status or question this message replies to."""
+        work = self._working.get((msg.group_id, msg.quote.timestamp)) if msg.quote is not None else None
+        return work.get_name() if work is not None else None
 
     def _cant_stop(self, work: asyncio.Task | None) -> None:
         """Forget the messages that stop this work, because it's done or already sending its answer."""
@@ -1643,6 +1649,7 @@ class TldrBot:
         try:
             answer = await self.agent.ask(
                 question, model, context=self._reply_context(msg), group_id=msg.group_id, sender=public_name(msg.sender_name),
+                run=str(msg.timestamp), about=self._run_replied_to(msg),
                 picture=picture, on_approval=on_approval, on_status=live.show,
             )
         except AgentError as e:

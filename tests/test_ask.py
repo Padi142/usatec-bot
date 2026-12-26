@@ -28,6 +28,7 @@ class FakeAgent:
     def __init__(self, error=None, search=True, action=None, notices=(), images=(), statuses=()):
         self.questions = []
         self.contexts = []
+        self.runs = []  # each question's run and the one it's about
         self.senders = []
         self.groups = []
         self.pictures = []
@@ -42,10 +43,11 @@ class FakeAgent:
         self.gate: asyncio.Event | None = None  # set to make asks hang until it's set
 
     async def ask(
-        self, question, model, context=None, *, group_id=None, sender=None, picture=None, on_approval=None, on_status=None,
+        self, question, model, context=None, *, group_id=None, run=None, about=None, sender=None, picture=None, on_approval=None, on_status=None,
     ):
         self.questions.append((question, model))
         self.contexts.append(context)
+        self.runs.append((run, about))
         self.senders.append(sender)
         self.groups.append(group_id)
         self.pictures.append(picture)
@@ -713,3 +715,20 @@ async def test_a_cross_only_stops_what_its_on():
     texts = [text for _, text, _ in bot.signal.sent]
     assert texts.count("🛑 Stopped.") == 1 and texts.count(ANSWER) == 1
 
+
+async def test_a_reply_to_a_running_answer_says_which_one_its_about():
+    bot = mention_bot()
+    bot.agent.gate = asyncio.Event()
+    bot.handle(envelope(group_data("\ufffc research cheese", ts=1, mentions=[bot_mention()])))
+    await asyncio.sleep(0.01)
+    # To the status, then to the question itself, and to something else.
+    bot.handle(envelope(group_data("why so long?", ts=2, quote=bot_quote("💭 Thinking…", 10_001))))
+    bot.handle(envelope(group_data("\ufffc what's up?", ts=3, mentions=[bot_mention()], quote=quote("research", 1))))
+    bot.handle(envelope(group_data("\ufffc hi", ts=4, mentions=[bot_mention()], quote=quote("hello", 777))))
+    await asyncio.sleep(0.01)
+    assert sorted(bot.agent.runs) == [("1", None), ("2", "1"), ("3", "1"), ("4", None)]
+    bot.agent.gate.set()
+    await finish_tasks(bot)
+    # Once it's done, there's nothing to look at any more.
+    await send_reply(bot, "thanks", 5, bot_quote("Python", 10_001))
+    assert bot.agent.runs[-1] == ("5", None)

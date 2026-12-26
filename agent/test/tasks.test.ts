@@ -160,7 +160,7 @@ describe("jobs", () => {
     for (let i = 1; i <= PARALLEL_JOBS; i++) await bot.job("more");
     expect((await bot.drain())[0]).toBe("🛠️ Background job J1 for Bob: first");
     expect(bot.runs).toHaveLength(PARALLEL_JOBS);
-    expect(bot.runs[0]?.request).toEqual({ question: "Do first", sender: "Bob" });
+    expect(bot.runs[0]?.request).toMatchObject({ question: "Do first", sender: "Bob", run: "J1" });
     expect(bot.runs[0]?.options?.background).toBe(true);
     bot.runs[0]?.finish({ sources: [{ title: "A", url: "https://a.example/" }], images: ["SlBFRw=="], notices: ["🧠 Remembered: x"] });
     await vi.advanceTimersByTimeAsync(0);
@@ -249,7 +249,7 @@ describe("scheduled prompts", () => {
     await bot.drain();
     vi.setSystemTime(new Date("2026-12-19T07:00:00Z"));
     expect(await bot.poll()).toBeNull();
-    expect(bot.runs.map(({ request }) => request)).toEqual([{ question: "Look up the weather", sender: "Bob" }]);
+    expect(bot.runs.map(({ request }) => request)).toMatchObject([{ question: "Look up the weather", sender: "Bob" }]);
     expect(bot.store.schedules()[0]?.next_run).toBe(Date.parse("2026-12-20T07:00:00Z"));
     bot.runs[0]?.finish();
     await vi.advanceTimersByTimeAsync(0);

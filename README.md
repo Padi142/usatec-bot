@@ -74,6 +74,9 @@ It replies at once and keeps editing that message to say what it's doing, like "
 answer or screenshots, the answer comes as a message of its own, because an edit may not notify
 anyone. Signal's apps only allow about 10 edits, so the updates get rarer the longer it takes. After about 40 minutes it goes on in a new status message.
 
+**To see what it's up to**, reply to its status message or just ask "what are you doing?" or "why is it taking so long?".
+It sums up what it's working on, background jobs included, while the work goes on.
+
 **To stop it**, react with ❌ to its status message or to your own question. It drops what it's doing at once. What it already did
 stays done. To stop a background job, ask it to cancel the job.
 

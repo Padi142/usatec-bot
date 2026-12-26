@@ -134,6 +134,8 @@ class AgentClient:
         context: ReplyContext | None = None,
         *,
         group_id: str | None = None,
+        run: str | None = None,
+        about: str | None = None,
         sender: str | None = None,
         picture: str | None = None,
         on_approval: OnApproval | None = None,
@@ -142,12 +144,15 @@ class AgentClient:
         """The agent's answer. Raises AgentError.
 
         group_id is where later messages about it go, like reminders. The model never sees it.
+        run names this question while the agent works on it, and about is the run whose message it replies to,
+        so that people can ask what the bot is up to.
         context is the chat message the question replies to, and picture describes the question's own
         pictures. The agent waits at an approval until decide() is called with its id, or gives up on it.
         """
         body: dict[str, object] = {"question": question, "model": model}
-        if group_id:
-            body["group"] = group_id
+        for name, value in (("group", group_id), ("run", run), ("about", about)):
+            if value:
+                body[name] = value
         if sender:
             body["sender"] = sender[:200]
         if picture:

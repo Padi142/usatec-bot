@@ -254,6 +254,45 @@ describe("createAsk", () => {
     });
   });
 
+  it("lets a question see what the group's other runs are up to, until they're done", async () => {
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const prompts: string[] = [];
+    const ask = createAsk(configure(), (slug) => {
+      let calls = 0;
+      return new MockLanguageModelV4({
+        doGenerate: async ({ prompt }) => {
+          if (slug === "asking") {
+            prompts.push(JSON.stringify(prompt.at(-1)));
+            return answer("Still looking for cheese.");
+          }
+          if (calls++ === 0) {
+            const step = toolCalls([{ toolName: "forget", input: { id: 7 } }]);
+            return { ...step, content: [{ type: "text", text: "First the <b>Gouda</b>, key ghp_0123456789abcdefghij" }, ...step.content] };
+          }
+          await gate;
+          return answer("Found it.");
+        },
+      });
+    });
+    const long = ask({ question: "Find the best cheese", sender: "Bob", group: "g", run: "1", model: "long" });
+    await vi.waitFor(async () => {
+      await ask({ question: "Why so long?", sender: "Eve", group: "g", about: "1", model: "asking" });
+      expect(prompts.at(-1)).toContain("the model is thinking");
+      expect(prompts.at(-1)).toContain("Latest thoughts");
+    });
+    expect(prompts.at(-1)).toContain("Question from Bob (THE MESSAGE REPLIES TO THIS ONE): Find the best cheese");
+    expect(prompts.at(-1)).toContain("ago: forget");
+    expect(prompts.at(-1)).toContain("First the ‹b›Gouda‹/b›, key [key]");
+    // Not in another group, and not once it's done.
+    await ask({ question: "q", group: "other", model: "asking" });
+    expect(prompts.at(-1)).not.toContain("cheese");
+    release();
+    await long;
+    await ask({ question: "q", group: "g", model: "asking" });
+    expect(prompts.at(-1)).not.toContain("running_work");
+  });
+
   it("asks again when the model ends without an answer, so the work before isn't lost", async () => {
     const { model, prompts } = scripted(toolCalls([{ toolName: "forget", input: { id: 1 } }]), answer(""), answer("  "), answer("42."));
     await expect(createAsk(configure(), model)({ question: "q" })).resolves.toMatchObject({ answer: "42." });

@@ -11,6 +11,7 @@ import { PASTED_ANSWER } from "./mcp/sign_in.js";
 import { describeFacts, memoryTools } from "./memory.js";
 import { hideAll, hideKeys, redact } from "./redact.js";
 import type { Run } from "./run.js";
+import { createRuns } from "./runs.js";
 import { runCodeTool, SandboxSession, type Runner } from "./sandbox.js";
 import { describeTool, WAITING_STATUS } from "./status.js";
 import type { Store } from "./store.js";
@@ -44,6 +45,9 @@ export const AskRequest = z.strictObject({
   question: z.string().trim().min(1).max(MAX_QUESTION_CHARS),
   /** The group it comes from. The agent only hands it back, so that later messages end up there. */
   group: z.string().min(1).max(100).optional(),
+  /** What to call this run while it's going on, and the run whose message this one replies to. */
+  run: z.string().min(1).max(40).optional(),
+  about: z.string().min(1).max(40).optional(),
   /** The display name of who asks. */
   sender: z.string().trim().min(1).max(200).optional(),
   /** What a vision model read in the pictures sent with the question. */
@@ -266,6 +270,7 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
   const languageModel = model ?? ((slug: string) => provider.chatModel(slug));
   const search = config.exaApiKey !== undefined;
 
+  const runs = createRuns();
   const { store, mcp, browserURL, tasks, maxSteps = MAX_STEPS } = config;
 
   return async (request, { signal, approve = async () => false, onStatus = () => undefined, background = false } = {}) => {
@@ -327,11 +332,13 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
           : {}),
       }),
       maxRetries: 1,
+      onStepEnd: ({ text, reasoningText }) => void (active.thoughts = text.trim() || reasoningText?.trim() || active.thoughts),
       onLanguageModelCallStart: () => trace.start({ kind: "model" }),
       onLanguageModelCallEnd: ({ finishReason, usage, performance }) =>
         trace.modelEnd(performance.responseTimeMs, finishReason, usage),
       onToolExecutionStart: ({ toolCall }) => {
         trace.start({ kind: "tool", name: toolCall.toolName });
+        runs.addStep(active, toolCall.toolName, toolCall.input);
         const status = describeTool(toolCall.toolName, toolCall.input);
         if (status !== undefined) onStatus(hideKeys(hideAll(status, run.secrets)));
       },
@@ -340,12 +347,14 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
     });
     const timeout = AbortSignal.timeout(timeoutMs);
     const abortSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const active = runs.start({ id: request.run, group, sender, question, background, trace, secrets: run.secrets });
+    const others = background ? undefined : runs.describeOthers(active, request.about);
     // A tool that's running can't always be stopped, but nothing it works in stays open after ❌ or a timeout.
     abortSignal.addEventListener("abort", () => {
       void sandbox?.close();
       void browser?.close();
     }, { once: true });
-    const messages: ModelMessage[] = [...history, { role: "user", content: askPrompt(request) }];
+    const messages: ModelMessage[] = [...history, { role: "user", content: [others, askPrompt(request)].filter(Boolean).join("\n\n") }];
     const generate = () => agentFor(false).generate({ messages, abortSignal });
     try {
       let result = await generate().catch((err: unknown) => {
@@ -393,6 +402,7 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
       if (isToolsUnsupported(cause)) throw new AskError("tools_unsupported", `${modelId} can't use tools`, upstream, trace, detail, run.notices);
       throw new AskError("model_error", redact(cause instanceof Error ? cause.message : String(cause)), upstream, trace, detail, run.notices);
     } finally {
+      runs.end(active);
       // Not awaited, so ending the sandbox and the browser doesn't hold up the answer.
       void sandbox?.close();
       void browser?.close();

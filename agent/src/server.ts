@@ -1,7 +1,7 @@
 /**
  * The agent that answers messages for the bot, for the bot on the compose network only.
  *
- *   POST /ask {question, group?, sender?, picture?, quote?: {text?, raw?, picture?}, model?}
+ *   POST /ask {question, group?, run?, about?, sender?, picture?, quote?: {text?, raw?, picture?}, model?}
  *     -> 200 with one JSON object per line, as things happen:
  *        {type: "status", status}  what it's doing right now, for people who wait
  *        {type: "approval", id, action}  the group has to confirm this, see below

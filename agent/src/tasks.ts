@@ -197,7 +197,7 @@ export function createTasks(store: Store, approvals: Approvals) {
         requests.delete(message); // Too late to ask, if the bot hasn't yet.
         return approved;
       };
-      const { answer, sources, notices, images } = await ask({ question: prompt, sender, ...(chosenModel !== undefined ? { model: chosenModel } : {}) }, { signal: abort.signal, approve, background: true });
+      const { answer, sources, notices, images } = await ask({ question: prompt, group: group_id, run: jobName(job), sender, ...(chosenModel !== undefined ? { model: chosenModel } : {}) }, { signal: abort.signal, approve, background: true });
       const links = sources.length > 0 ? `\n\nSources:\n${sources.map(({ url }) => `- ${url}`).join("\n")}` : "";
       finish({ text: `✅ ${name}\n\n${answer}${links}`, markdown: true, images }, notices);
       console.log(`job ok ms=${Date.now() - started}`);
