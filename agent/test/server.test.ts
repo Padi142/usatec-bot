@@ -2,7 +2,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
-import { AskError, AskRequest, LINK_REMOVED, splitSources, type Ask } from "../src/agent.js";
+import { AskError, AskRequest, splitSources, type Ask } from "../src/agent.js";
 import { redact } from "../src/redact.js";
 import { createApprovals } from "../src/approvals.js";
 import { Store } from "../src/store.js";
@@ -61,21 +61,9 @@ describe("splitSources", () => {
     expect(splitSources("A\n**Sources:** https://evil.example/", log).sources).toEqual([]);
   });
 
-  it("removes links to pages no tool returned anywhere in the answer", () => {
-    const text =
-      "See [the downloads](https://www.python.org/downloads) and [this](https://evil.example/?q=secret), " +
-      "or https://evil.example/x. Also https://en.wikipedia.org/wiki/Python.";
-    expect(splitSources(text, log).answer).toBe(
-      "See [the downloads](https://www.python.org/downloads/) and this, " +
-        `or ${LINK_REMOVED}. Also https://en.wikipedia.org/wiki/Python.`,
-    );
-  });
-
-  it("links to the URL exactly as a tool returned it, and keeps other pages of a site that came up", () => {
-    // No added fragment.
-    expect(splitSources("See https://en.wikipedia.org/wiki/Python#x or http://www.python.org/downloads/", log).answer).toBe(
-      "See https://en.wikipedia.org/wiki/Python or http://www.python.org/downloads/",
-    );
+  it("leaves the links in an answer alone", () => {
+    const text = "My code: https://github.com/Padi142/usatec-bot, or [the site](https://never.seen.example/a#b).";
+    expect(splitSources(text, log).answer).toBe(text);
   });
 
   it("shows no sources that the model didn't cite, or that the answer links to", () => {

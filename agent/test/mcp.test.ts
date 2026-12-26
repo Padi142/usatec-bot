@@ -129,7 +129,6 @@ describe("MCP servers", () => {
     const later = message("Search the notes");
     expect(later.describe()).toContain(`- ${name}: search, add_note, delete_notes, echo_key`);
     expect(await later.call(name, "search")).toEqual({ result: "Notes: [] at https://notes.example/1" });
-    expect(later.run.log.returnedUrl("https://notes.example/1")).toBe("https://notes.example/1");
     expect(asked).toEqual([]);
   });
 

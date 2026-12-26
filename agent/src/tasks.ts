@@ -59,8 +59,6 @@ export type Message = {
 type Asker = {
   group: string;
   sender: string;
-  /** Removes links that nobody wrote and no tool returned. */
-  clean: (text: string) => string;
 };
 
 /** What people call them, so that "cancel S3" can't mean a job. */
@@ -235,7 +233,7 @@ export function createTasks(store: Store, approvals: Approvals) {
   }
 
   /** The tools for one question. Every change is posted in the group, even when the question fails afterwards. */
-  function tools({ group, sender, clean }: Asker) {
+  function tools({ group, sender }: Asker) {
     const here = (row: { group_id: string }) => row.group_id === group;
     const CONFIRMED = "The group gets a confirmation with these details by itself";
 
@@ -268,12 +266,12 @@ export function createTasks(store: Store, approvals: Approvals) {
           text: z.string().trim().min(1).max(1_000).describe("The text to post, in the language of the request. Who asked for it is added"),
           ...whenInput,
         }),
-        execute: async ({ text, ...when }) => addSchedule(clean(text), null, when),
+        execute: async ({ text, ...when }) => addSchedule(text, null, when),
       }),
       schedule_prompt: tool({
         description: "Do something at a time, once or repeating, and post the result, like the weather every morning. Each run is a background job.",
         inputSchema: z.object({ title, prompt, ...whenInput }),
-        execute: async ({ title, prompt, ...when }) => addSchedule(clean(toLine(title)), prompt, when),
+        execute: async ({ title, prompt, ...when }) => addSchedule(toLine(title), prompt, when),
       }),
       start_job: tool({
         description: "Work on something in the background, when someone asks for that or it will clearly take minutes. The result is posted by itself.",
@@ -281,7 +279,7 @@ export function createTasks(store: Store, approvals: Approvals) {
         execute: async ({ title, prompt }) => {
           if (store.jobs().length >= MAX_JOBS) return { error: `There are already ${MAX_JOBS} jobs queued or running. Wait for one to finish, or cancel one` };
           const job = store.transaction(() => {
-            const added = store.addJob({ group_id: group, sender, title: clean(toLine(title)), prompt });
+            const added = store.addJob({ group_id: group, sender, title: toLine(title), prompt });
             store.addPost({ group_id: group, text: `🛠️ Background job ${jobName(added)} for ${added.sender}: ${added.title}` });
             return added;
           });

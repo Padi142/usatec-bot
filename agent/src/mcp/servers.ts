@@ -189,7 +189,6 @@ export function createMcpServers(store: Store, { fetch = publicFetch(), repos }:
         ? await callRepo(serverName, definition, input, signal)
         : await callTool(endpoint, definition, input, accessFor(serverName, server), { fetch, abortSignal: signal });
       const result = hideAll(text, credentials(find(serverName)));
-      run.log.noteLinks(result);
       // Wrong arguments are the usual reason, so show what the tool expects.
       return failed ? { error: result, inputSchema: definition.inputSchema } : { result };
     } catch (error) {

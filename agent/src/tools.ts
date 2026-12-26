@@ -17,15 +17,6 @@ export type Source = { title: string; url: string };
 export class SourceLog {
   readonly fetched: Source[] = [];
   readonly searched: Source[] = [];
-  readonly #links = new Map<string, string>();
-
-  /** Let the answer use the links in a text, like the question or a tool's result. */
-  noteLinks(text: string): void {
-    for (const url of findUrls(text)) {
-      const key = citationKey(url);
-      if (key !== null && !this.#links.has(key)) this.#links.set(key, url);
-    }
-  }
 
   addSearched(sources: Source[]): void {
     this.searched.push(...sources);
@@ -33,18 +24,6 @@ export class SourceLog {
 
   addFetched(source: Source): void {
     this.fetched.push(source);
-  }
-
-  /** The URL exactly as a tool returned it, for a link in the answer to point at, or null. */
-  returnedUrl(url: string): string | null {
-    const key = citationKey(url);
-    return key === null ? null : (this.all().find((s) => citationKey(s.url) === key)?.url ?? this.#links.get(key) ?? null);
-  }
-
-  /** Whether a tool or person brought up this site, even if not this very page. */
-  knowsSite(url: string): boolean {
-    const host = URL.parse(url)?.host;
-    return host !== undefined && [...this.all().map((s) => s.url), ...this.#links.values()].some((known) => URL.parse(known)?.host === host);
   }
 
   /** Every returned page, fetched ones first, without duplicate URLs. */
@@ -179,7 +158,6 @@ export function fetchTool(log: SourceLog, policy?: Policy, savedKeys: () => Save
         const title = hide(readable.title ?? address);
         const text = truncate(hide(readable.text), MAX_PAGE_CHARS);
         if (page.status >= 400) return { url: address, error: `HTTP ${page.status}`, text };
-        log.noteLinks(text);
         if (method === "GET") log.addFetched({ title, url: address });
         return { url: address, status: page.status, title, text };
       } catch (err) {

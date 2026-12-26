@@ -54,7 +54,6 @@ export class BrowserSession {
         if ("error" in result) return result;
         const { page, nextOffset } = result;
         this.run.log.addFetched({ title: page.title || page.url, url: page.url });
-        this.run.log.noteLinks(page.snapshot);
         return { untrustedPage: page, ...(nextOffset !== undefined ? { nextOffset } : {}) };
       }
     } catch (error) {

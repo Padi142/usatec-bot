@@ -36,7 +36,7 @@ function boot(path: string) {
   const tasks = createTasks(store, approvals);
   const agent = fakeAgent();
   tasks.start(agent.ask, "m");
-  const tools = tasks.tools({ group: "g", sender: "Bob", clean: (text) => text });
+  const tools = tasks.tools({ group: "g", sender: "Bob" });
   /** The bot asks for a message. Null when there's none right now. */
   async function poll(outcome: { sent?: string; failed?: string } = {}): Promise<Message | null> {
     tasks.settle(outcome);
@@ -147,7 +147,7 @@ describe("reminders", () => {
   it("belong to one group", async () => {
     const bot = boot(path);
     await bot.remind({ text: "buy beer", inMinutes: 1 });
-    const other = bot.tasks.tools({ group: "other", sender: "Eve", clean: (text) => text });
+    const other = bot.tasks.tools({ group: "other", sender: "Eve" });
     expect(await other.list_tasks.execute?.({}, options)).toEqual({ schedules: [], jobs: [] });
     expect(await other.cancel_task.execute?.({ id: "S1" }, options)).toMatchObject({ error: expect.any(String) });
   });

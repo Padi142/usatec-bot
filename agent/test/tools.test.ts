@@ -20,13 +20,6 @@ describe("normalizeUrl", () => {
     expect(normalizeUrl("https://example.com/a/")).not.toBe(normalizeUrl("https://example.com/a"));
     expect(normalizeUrl("https://user:pw@example.com/a")).toBeNull();
   });
-
-  it("lets an answer link to a page in the question only by its exact scheme", () => {
-    const log = new SourceLog();
-    log.noteLinks("see https://example.com/a?sig=1");
-    expect(log.returnedUrl("https://example.com/a?sig=1#x")).toBe("https://example.com/a?sig=1");
-    expect(log.returnedUrl("http://example.com/a?sig=1")).toBeNull();
-  });
 });
 
 describe("webSearchTool", () => {
@@ -97,9 +90,7 @@ describe("fetchTool", () => {
     const log = new SourceLog();
     expect(await run({ url: `${base}/page` }, log)).toEqual({ url: `${base}/page`, status: 200, title: "Page", text: "Page\n\nHi there" });
     expect(log.fetched).toEqual([{ title: "Page", url: `${base}/page` }]);
-    expect(log.returnedUrl(`${base}/linked`)).toBeNull();
     expect(await run({ url: `${base}/page`, links: true }, log)).toMatchObject({ text: `Page\n\nHi there [${base}/linked]` });
-    expect(log.returnedUrl(`${base}/linked`)).toBe(`${base}/linked`);
   });
 
   it("sends a method, headers and a body, and shows what an API says about an error", async () => {

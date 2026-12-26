@@ -197,28 +197,8 @@ export const LAST_STEP =
   "You can't call tools any more. Write your answer now from what you found so far, and say what you couldn't finish.";
 
 const SOURCES_LINE = /^\s*\**sources?\**\s*:\**(.*)$/i;
-const MARKDOWN_LINK = /\[([^\]\n]*)\]\((https?:\/\/[^\s)]+)\)/gi;
-const BARE_URL = /https?:\/\/[^\s<>()"'\[\]{}]+/gi;
-export const LINK_REMOVED = "[link removed]";
 
-/**
- * Remove links the model made up, anywhere in the answer: a Markdown link keeps its label, a bare URL
- * becomes LINK_REMOVED. Links to a page a tool returned are rewritten to the URL exactly as it was, and
- * other pages of a site that came up may stay as they are.
- */
-export function scrubLinks(text: string, log: SourceLog): string {
-  return text
-    .replace(MARKDOWN_LINK, (_link: string, label: string, url: string) => {
-      const returned = log.returnedUrl(url);
-      return returned !== null ? `[${label}](${returned})` : log.knowsSite(url) ? `[${label}](${url})` : label;
-    })
-    .replace(BARE_URL, (match: string) => {
-      const url = findUrls(match)[0] ?? match;
-      return (log.returnedUrl(url) ?? (log.knowsSite(url) ? url : LINK_REMOVED)) + match.slice(url.length);
-    });
-}
-
-/** Split the model's "Sources:" line off its answer, resolve it to the pages the tools saw, and scrub other links. */
+/** Split the model's "Sources:" line off its answer, and resolve it to the pages the tools saw. */
 export function splitSources(text: string, log: SourceLog): { answer: string; sources: Source[] } {
   const lines = text.trimEnd().split("\n");
   let cited: string[] = [];
@@ -230,7 +210,7 @@ export function splitSources(text: string, log: SourceLog): { answer: string; so
   const byUrl = new Map(log.all().map((s) => [citationKey(s.url), s]));
   // Only pages a tool actually returned.
   const sources = [...new Set(cited.map(citationKey))].flatMap((u) => (u === null ? [] : (byUrl.get(u) ?? [])));
-  const answer = scrubLinks(lines.join("\n").trim(), log);
+  const answer = lines.join("\n").trim();
   // Only what the model chose to cite, and not twice when the answer has the link already.
   return { answer, sources: sources.filter(({ url }) => !answer.includes(url)).slice(0, MAX_SOURCES) };
 }
@@ -282,7 +262,6 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
     const log = new SourceLog();
     // A job's question was written by the model, so nothing in it counts as a person's words.
     const words = background ? "" : [question, quote?.raw ?? ""].join("\n");
-    log.noteLinks(words);
     // Timings, tool names and errors only: tool inputs can hold the question.
     const trace = new Trace();
     const run: Run = {
@@ -298,7 +277,7 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
     };
     const sandbox = config.startSandbox && new SandboxSession(config.startSandbox);
     const browser = browserURL === undefined ? undefined : new BrowserSession(browserURL, run, background);
-    const taskTools = background || group === undefined ? undefined : tasks?.tools({ group, sender, clean: (text) => scrubLinks(text, log) });
+    const taskTools = background || group === undefined ? undefined : tasks?.tools({ group, sender });
     const tools = {
       fetch: fetchTool(log, config.fetchPolicy, () => store.keys()),
       ...keyTools(store, run),
