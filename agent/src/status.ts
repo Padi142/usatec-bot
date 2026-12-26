@@ -37,6 +37,8 @@ export function describeTool(name: string, rawInput: unknown): string | undefine
       return "🔌 Connecting an MCP server";
     case "mcp_install":
       return `🔌 Installing ${short(URL.parse(repo ?? "")?.pathname.slice(1) || "an MCP server")}, this can take a few minutes`;
+    case "mcp_proxy":
+      return `🏠 Switching the proxy for ${short(server ?? "an MCP server")}`;
     case "mcp_tools":
       return `🔌 Looking at what ${short(server ?? "the MCP server")} can do`;
     case "mcp_call":

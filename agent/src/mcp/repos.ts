@@ -31,12 +31,38 @@ export type RepoSpec = {
   env: Record<string, string>;
   /** Needs more than 512 MB of memory. */
   large: boolean;
+  /** Sends its web traffic through the proxy. */
+  proxy?: boolean | undefined;
 };
+
+/**
+ * A proxy behind Cloudflare Access, for sites that block data centers. It runs elsewhere, on a home connection,
+ * and decides itself which sites it lets through: a server could read this token, since it runs next to the tunnel.
+ */
+export type ProxyAccess = { host: string; tokenId: string; tokenSecret: string };
+
+const PROXY_URL = "http://127.0.0.1:1080";
+/** Stands for PROXY_URL in a server's environment, for one that has a variable of its own for it. */
+const PROXY_PLACEHOLDER = "{{proxy}}";
+const CLOUDFLARED = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64";
+
+/** A server's environment, with the proxy where it wants it, or without any trace of it. */
+function environment({ env, proxy }: RepoSpec): Record<string, string> {
+  if (!proxy) return Object.fromEntries(Object.entries(env).filter(([, value]) => !value.includes(PROXY_PLACEHOLDER)));
+  const usual = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"].flatMap((name) => [[name, PROXY_URL], [name.toLowerCase(), PROXY_URL]]);
+  return {
+    ...Object.fromEntries(usual),
+    NO_PROXY: "localhost,127.0.0.1",
+    ...Object.fromEntries(Object.entries(env).map(([name, value]) => [name, value.replaceAll(PROXY_PLACEHOLDER, PROXY_URL)])),
+  };
+}
 
 /** A server that's installed and running, or asleep. Saved as JSON. */
 export type RepoServer = RepoSpec & {
   machine: string;
   pid: number;
+  /** The process that connects it to the proxy. */
+  tunnel?: number | undefined;
   /** What the process answered to `initialize`. Servers only expect that once. */
   session: object;
 };
@@ -146,7 +172,7 @@ const until = <T>(work: Promise<T>, signal: AbortSignal | undefined) =>
     }),
   ]);
 
-export function createRepoServers(machines: Machines) {
+export function createRepoServers(machines: Machines, proxy?: ProxyAccess) {
   // Two calls must not both start a server that stopped. Other servers don't have to wait for that.
   const queues = new Map<string, ReturnType<typeof createQueue>>();
   const queueFor = (repo: string) => {
@@ -155,16 +181,41 @@ export function createRepoServers(machines: Machines) {
     return queue;
   };
 
+  /** Open the way to the proxy on a machine, as root, so that the server doesn't get the token handed to it. */
+  async function openTunnel(machine: Machine): Promise<number> {
+    if (proxy === undefined) throw new McpError("The proxy isn't set up any more. Turn it off for this server.");
+    const root = { env: {}, root: true };
+    const installed = await machine.run(`command -v cloudflared || (curl -fsSL -o /usr/local/bin/cloudflared ${CLOUDFLARED} && chmod +x /usr/local/bin/cloudflared)`, { ...root, timeoutMs: 60_000 });
+    if (installed.exitCode !== 0) throw new McpError(`Installing cloudflared for the proxy failed:\n${tail(installed.output)}`);
+    const pid = await machine.spawn(`exec cloudflared access tcp --hostname ${proxy.host} --url 127.0.0.1:1080 >/tmp/cloudflared.log 2>&1`, {
+      TUNNEL_SERVICE_TOKEN_ID: proxy.tokenId, TUNNEL_SERVICE_TOKEN_SECRET: proxy.tokenSecret,
+    }, true);
+    const ready = await machine.run("for i in $(seq 100); do (echo > /dev/tcp/127.0.0.1/1080) 2>/dev/null && exit 0; sleep 0.1; done; cat /tmp/cloudflared.log; exit 1 # cloudflared", { ...root, timeoutMs: 30_000 });
+    if (ready.exitCode !== 0) throw new McpError(`The proxy can't be reached right now:\n${tail(ready.output)}`);
+    return pid;
+  }
+
+  const isAlive = async (machine: Machine, { pid, tunnel }: RepoServer) =>
+    (await machine.isRunning(pid)) && (tunnel === undefined || (await machine.isRunning(tunnel)));
+
+  /** Stop what's left of a server on its machine, and start it again. */
+  async function relaunch(machine: Machine, server: RepoServer, signal: AbortSignal | undefined) {
+    for (const pid of [server.pid, server.tunnel]) if (pid !== undefined) await machine.kill(pid).catch(() => undefined);
+    const { pid: _pid, tunnel: _tunnel, session: _session, machine: _machine, ...spec } = server;
+    return launch(machine, spec, signal);
+  }
+
   /** Start the server on a machine that has it installed, and read its tools. */
   async function launch(machine: Machine, spec: RepoSpec, signal: AbortSignal | undefined): Promise<{ server: RepoServer; tools: McpTool[] }> {
+    const tunnel = spec.proxy ? await openTunnel(machine) : undefined;
     // On lines of its own, so that a command with && or a comment in it stays whole.
-    const pid = await machine.spawn(`cd ~/server && {\n${spec.run}\n} 2>~/server.log`, spec.env);
+    const pid = await machine.spawn(`cd ~/server && {\n${spec.run}\n} 2>~/server.log`, environment(spec));
     const transport = new ProcessTransport(machine, pid);
     try {
       const tools = await exchange(transport, spec.repo, { abortSignal: signal, timeoutMs: START_TIMEOUT_MS }, listTools, stopped);
       if (tools.length === 0) throw new McpError(`${spec.repo} runs, but it has no tools to offer.`);
       if (transport.session === undefined) throw new McpError(`${spec.repo} doesn't speak MCP properly.`);
-      return { server: { ...spec, machine: machine.id, pid, session: transport.session }, tools };
+      return { server: { ...spec, machine: machine.id, pid, tunnel, session: transport.session }, tools };
     } catch (error) {
       const { output } = await machine.run("tail -c 4000 ~/server.log", { env: {}, timeoutMs: 10_000 }).catch(() => ({ output: "" }));
       throw new McpError(`${spec.repo} didn't start as an MCP server. ${error instanceof McpError ? error.message : ""}\nIts log:\n${tail(output)}`);
@@ -180,7 +231,8 @@ export function createRepoServers(machines: Machines) {
       ];
       for (const { what, command, timeoutMs } of steps) {
         // Without a terminal, git would otherwise wait for a password when there's no such repository.
-        const env = { ...spec.env, GIT_TERMINAL_PROMPT: "0", CI: "1" };
+        // Never through the proxy, which only lets a few sites through.
+        const env = { ...environment({ ...spec, proxy: false }), GIT_TERMINAL_PROMPT: "0", CI: "1" };
         const { exitCode, output } = await until(machine.run(command, { env, timeoutMs }), signal).catch((error: unknown) => {
           throw error instanceof McpError ? error : new McpError(`${what} ${spec.repo} didn't finish within ${timeoutMs / 1000} seconds.`);
         });
@@ -206,8 +258,8 @@ export function createRepoServers(machines: Machines) {
     const { machine, server } = await queueFor(find().repo)(async () => {
       const current = find();
       const opened = await until(machines.open(current.machine), signal);
-      if (opened !== null && (await opened.isRunning(current.pid))) return { machine: opened, server: current };
-      const { server } = opened !== null ? await launch(opened, current, signal) : await install(current, signal);
+      if (opened !== null && (await isAlive(opened, current))) return { machine: opened, server: current };
+      const { server } = opened !== null ? await relaunch(opened, current, signal) : await install(current, signal);
       save(server);
       const machine = opened ?? (await machines.open(server.machine));
       if (machine === null) throw new McpError(`${current.repo} can't be started right now.`);
@@ -221,7 +273,15 @@ export function createRepoServers(machines: Machines) {
     }
   }
 
-  return { install, call, remove: ({ machine }: RepoServer) => machines.remove(machine).catch(() => undefined) };
+  /** Turn the proxy on or off for a server, which restarts it but doesn't install it again. */
+  const setProxy = (current: RepoServer, on: boolean, signal?: AbortSignal) => queueFor(current.repo)(async () => {
+    const machine = await until(machines.open(current.machine), signal);
+    const launched = machine !== null ? await relaunch(machine, { ...current, proxy: on }, signal) : await install({ ...current, proxy: on }, signal);
+    await machine?.sleepIn(IDLE_MS);
+    return launched;
+  });
+
+  return { install, call, setProxy, hasProxy: proxy !== undefined, remove: ({ machine }: RepoServer) => machines.remove(machine).catch(() => undefined) };
 }
 
 export type RepoServers = ReturnType<typeof createRepoServers>;

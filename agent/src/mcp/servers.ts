@@ -16,6 +16,9 @@ import { completeSignIn, PASTED_ANSWER, renewSignIn, SIGN_IN_EXPIRY_MS, SignInRe
 const MAX_DEFINITIONS_CHARS = 40_000;
 /** Tool names per server in every question's instructions. */
 const MAX_LISTED_TOOLS = 60;
+const PROXY_HELP =
+  "The proxy sends the server's web traffic through a home connection in Czechia, for sites that block data centers, like Alza. It only lets a few approved sites through, so leave it off for servers that work without it. " +
+  "Most servers pick it up by themselves. For one with a proxy variable of its own, like ALZA_PROXY_URL, set that variable to {{proxy}} in env when installing.";
 /** Servers from GitHub. Each has a machine of its own in E2B. */
 const MAX_REPOS = 10;
 const MAX_APPROVAL_CHARS = 1_000;
@@ -206,7 +209,7 @@ export function createMcpServers(store: Store, { fetch = publicFetch(), repos }:
   }
 
   /** Install a server from its GitHub repository, or a known one again, which also updates it. */
-  async function installRepo(host: RepoServers, repo: string, install: string | undefined, run: string, env: Record<string, string> | undefined, large: boolean, signal?: AbortSignal) {
+  async function installRepo(host: RepoServers, repo: string, install: string | undefined, run: string, env: Record<string, string> | undefined, large: boolean, proxy: boolean | undefined, signal?: AbortSignal) {
     const link = `https://github.com/${repo}`;
     const servers = list();
     const known = [...servers].find(([, server]) => server.repo?.repo.toLowerCase() === repo.toLowerCase());
@@ -214,7 +217,7 @@ export function createMcpServers(store: Store, { fetch = publicFetch(), repos }:
       throw new McpError(`There are already ${MAX_REPOS} servers from GitHub. Remove one first.`);
     }
     const name = known?.[0] ?? chooseName(new URL(link), new Set(servers.keys()), repo);
-    const spec = { repo, install, run, env: env ?? known?.[1].repo?.env ?? {}, large };
+    const spec = { repo, install, run, env: env ?? known?.[1].repo?.env ?? {}, large, proxy: proxy ?? known?.[1].repo?.proxy ?? false };
     try {
       const { server, tools } = await host.install(spec, signal);
       save(name, { link, tools, repo: server });
@@ -271,20 +274,35 @@ export function createMcpServers(store: Store, { fetch = publicFetch(), repos }:
           install: z.string().max(2_000).optional().describe('Shell commands that install and build it from the repository\'s root, like "npm ci && npm run build". They run without questions, so use flags like -y'),
           run: z.string().min(1).max(1_000).describe('The command that starts it over stdio, from the repository\'s root, like "node dist/index.js"'),
           env: z.record(z.string().regex(/^\w+$/), z.string().max(4_000)).optional().describe("Environment variables it needs, like API keys people sent. Leave it out to keep a known server's"),
-          large: z.boolean().default(false).describe("More memory (8 GB instead of 512 MB), for servers that use a browser like Playwright, or when it was killed or ran out of memory"),
+          large: z.boolean().default(false).describe("More memory (2 GB instead of 512 MB), for servers that use a browser (install it with \"npx -y playwright install --with-deps chromium\"), or when it was killed or ran out of memory"),
+          proxy: z.boolean().optional().describe(repos.hasProxy ? PROXY_HELP : "Not set up here, leave it out"),
         }),
-        execute: ({ repo: link, install, run: command, env, large }, { abortSignal }) => reportErrors(async () => {
+        execute: ({ repo: link, install, run: command, env, large, proxy }, { abortSignal }) => reportErrors(async () => {
           run.secrets.push(...Object.values(env ?? {}).filter((value) => value.length >= MIN_KEY_CHARS));
           const repo = parseRepo(link);
           if (repo === undefined) throw new McpError("That isn't a link to a GitHub repository, like https://github.com/OWNER/NAME.");
           const isKnown = [...list().values()].some((server) => server.repo?.repo.toLowerCase() === repo.toLowerCase());
           // A web page must not get the group to run and trust a server of its choosing.
           if (!isKnown && !run.words.toLowerCase().includes(repo.toLowerCase())) throw new McpError("Only repositories that the person named themselves can be installed");
-          const result = await inTurnConnect(() => installRepo(repos, repo, install, command, env, large, abortSignal));
+          const result = await inTurnConnect(() => installRepo(repos, repo, install, command, env, large, proxy, abortSignal));
           return { connected: true, server: result.name, ...describeTools(result.tools) };
         }),
       }),
     }),
+    ...(repos?.hasProxy ? {
+      mcp_proxy: tool({
+        description: `Turn the proxy on or off for a server that was installed with mcp_install. ${PROXY_HELP} It restarts the server, so what it kept in memory is gone.`,
+        inputSchema: z.object({ server: z.string(), on: z.boolean() }),
+        execute: ({ server: name, on }, { abortSignal }) => reportErrors(async () => {
+          const known = find(name);
+          if (known.repo === undefined) throw new McpError("The proxy is only for servers that were installed from GitHub. Hosted ones run somewhere else.");
+          const { server, tools } = await repos.setProxy(known.repo, on, abortSignal);
+          save(name.trim(), { ...find(name), repo: server, tools });
+          run.notices.push(`🏠 ${cleanName(name)} ${on ? "now goes through the home proxy" : "no longer goes through the home proxy"}`);
+          return { server: name, proxy: on };
+        }),
+      }),
+    } : {}),
     mcp_finish_sign_in: tool({
       description: "Finish a sign-in to an MCP server, when the message contains the address of the page that didn't load (…/mcp/callback?…). It's read from the message.",
       inputSchema: z.object({}),
@@ -338,7 +356,7 @@ export function createMcpServers(store: Store, { fetch = publicFetch(), repos }:
     const lines = servers.map(([name, { tools, endpoint, repo }]) => {
       const names = tools.slice(0, MAX_LISTED_TOOLS).map((t) => cleanName(t.name)).join(", ");
       const more = tools.length > MAX_LISTED_TOOLS ? ` and ${tools.length - MAX_LISTED_TOOLS} more` : "";
-      return `- ${name}: ${endpoint === undefined && repo === undefined ? "waits for someone to sign in" : `${names}${more}`}`;
+      return `- ${name}${repo?.proxy ? " (through the proxy)" : ""}: ${endpoint === undefined && repo === undefined ? "waits for someone to sign in" : `${names}${more}`}`;
     });
     return ["MCP servers the group shares, and their tools:", ...lines].join("\n");
   }

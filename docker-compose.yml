@@ -74,6 +74,10 @@ services:
       - EXA_API_KEY=${EXA_API_KEY:-}
       - E2B_API_KEY=${E2B_API_KEY:-}
       - DB_PATH=/data/agent.db
+      # Optional proxy for MCP servers from GitHub, see "MCP servers" in the README.
+      - PROXY_HOST=${PROXY_HOST:-}
+      - PROXY_TOKEN_ID=${PROXY_TOKEN_ID:-}
+      - PROXY_TOKEN_SECRET=${PROXY_TOKEN_SECRET:-}
       # Set it to nothing to turn the browser off.
       - BROWSER_URL=${BROWSER_URL-http://browser:8788}
     volumes:

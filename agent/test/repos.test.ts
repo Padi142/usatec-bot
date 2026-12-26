@@ -45,6 +45,7 @@ class LocalMachines implements Machines {
       id: home,
       run: async (command, { env }) => {
         this.commands.push(command);
+        if (command.includes("cloudflared")) return { exitCode: 0, output: "" };
         const cloned = command.startsWith("git clone");
         const child = start(cloned ? "mkdir ~/server" : command, env);
         let output = "";
@@ -55,11 +56,16 @@ class LocalMachines implements Machines {
         return { exitCode, output };
       },
       spawn: async (command, env) => {
-        const child = start(command, env);
+        if (command.includes("cloudflared")) this.commands.push(`${command} ${env["TUNNEL_SERVICE_TOKEN_ID"]}`);
+        const child = start(command.includes("cloudflared") ? "sleep 1000" : command, env);
         const pid = child.pid ?? 0;
         processes.set(pid, child);
         child.on("close", () => processes.delete(pid));
         return pid;
+      },
+      kill: async (pid) => {
+        const child = processes.get(pid);
+        if (child) await new Promise((done) => (child.on("close", done), process.kill(-pid, "SIGKILL")));
       },
       isRunning: async (pid) => processes.has(pid),
       listen: async (pid, onStdout, onExit) => {
@@ -108,12 +114,13 @@ describe("MCP servers from GitHub", () => {
   afterEach(() => Promise.all([...machines.machines.keys()].map((id) => machines.remove(id))));
 
   /** The tools for one message. Everything but the store and the machines is new, like after a restart. */
+  const proxy = { host: "egress.test", tokenId: "id", tokenSecret: "secret" };
   function message(words: string) {
     const run: Run = {
       sender: "Bob", words, log: new SourceLog(), notices: [], images: [], confirmed: [], secrets: [],
       approve: async (action) => (asked.push(action), false),
     };
-    const servers = createMcpServers(store, { repos: createRepoServers(machines) });
+    const servers = createMcpServers(store, { repos: createRepoServers(machines, proxy) });
     const tools = servers.tools(run);
     const options = { toolCallId: "1", messages: [], context: {} };
     return {
@@ -121,6 +128,7 @@ describe("MCP servers from GitHub", () => {
       describe: servers.describe,
       install: (input: object = {}) => tools.mcp_install?.execute?.({ repo: LINK, run: "node server.cjs", env: { API_KEY: KEY }, large: false, ...input }, options),
       call: (tool: string, who = "Bob") => tools.mcp_call.execute?.({ server: "cheese-mcp", tool, arguments: { who } }, options),
+      setProxy: (on: boolean) => tools.mcp_proxy?.execute?.({ server: "cheese-mcp", on }, options),
       remove: () => tools.mcp_remove.execute?.({ server: "cheese-mcp" }, options),
     };
   }
@@ -138,6 +146,30 @@ describe("MCP servers from GitHub", () => {
     expect(await message("").call("count")).toEqual({ result: "call 4 for Bob with [key]" });
     expect(await message("").call("delete_all")).toMatchObject({ error: expect.stringContaining("confirmed") });
     expect(asked[0]).toContain("delete_all");
+  });
+
+  it("sends one through the proxy only while that's on", async () => {
+    await message(LINK).install({ env: { API_KEY: "{{proxy}}" } });
+    // Off by default, and then the server doesn't hear of it.
+    expect(await message("").call("count")).toEqual({ result: "call 1 for Bob with undefined" });
+    expect(machines.commands.join()).not.toContain("cloudflared");
+    const on = message("");
+    expect(await on.setProxy(true)).toEqual({ server: "cheese-mcp", proxy: true });
+    expect(on.run.notices).toEqual(["🏠 cheese-mcp now goes through the home proxy"]);
+    expect(machines.commands).toContainEqual(expect.stringMatching(/cloudflared access tcp --hostname egress\.test .* id$/));
+    expect(await message("").call("count")).toEqual({ result: "call 1 for Bob with http://127.0.0.1:1080" });
+    expect(message("").describe()).toContain("cheese-mcp (through the proxy)");
+    // A new version keeps it.
+    await message(LINK).install({ env: undefined });
+    expect(await message("").call("count")).toEqual({ result: "call 1 for Bob with http://127.0.0.1:1080" });
+    // Both the server and its tunnel are gone after a crash, and both come back.
+    const [id = ""] = machines.machines.keys();
+    await machines.crash(id);
+    expect(await message("").call("count")).toEqual({ result: "call 1 for Bob with http://127.0.0.1:1080" });
+    expect(machines.machines.get(id)?.processes.size).toBe(2);
+    await message("").setProxy(false);
+    expect(await message("").call("count")).toEqual({ result: "call 1 for Bob with undefined" });
+    expect(machines.machines.get(id)?.processes.size).toBe(1);
   });
 
   it("starts one again after a crash, and installs it again when its machine is gone", async () => {

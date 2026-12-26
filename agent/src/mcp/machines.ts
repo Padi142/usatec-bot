@@ -4,9 +4,10 @@ import { NotFoundError, Sandbox } from "e2b";
 export type Machine = {
   id: string;
   /** Run a command to its end. Output is both streams, in order. */
-  run(command: string, options: { env: Record<string, string>; timeoutMs: number }): Promise<{ exitCode: number; output: string }>;
+  run(command: string, options: { env: Record<string, string>; timeoutMs: number; root?: boolean }): Promise<{ exitCode: number; output: string }>;
   /** Start a process that keeps running, with a stdin to write to. Returns its pid. */
-  spawn(command: string, env: Record<string, string>): Promise<number>;
+  spawn(command: string, env: Record<string, string>, root?: boolean): Promise<number>;
+  kill(pid: number): Promise<void>;
   isRunning(pid: number): Promise<boolean>;
   /** Hear a process's stdout from now on, and when it ends, until the returned function is called. */
   listen(pid: number, onStdout: (data: string) => void, onExit: () => void): Promise<() => Promise<void>>;
@@ -22,8 +23,8 @@ export type Machines = {
   remove(id: string): Promise<void>;
 };
 
-/** E2B's own images, both with Node.js, Python and git. 2 CPUs with 512 MB cost about $0.11 per hour awake, 4 with 8 GB $0.33. */
-const TEMPLATES = { normal: "base", large: "mcp-gateway" };
+/** E2B's own images, both with Node.js, Python and git. 2 CPUs with 512 MB cost about $0.11 per hour awake, with 2 GB $0.13. */
+const TEMPLATES = { normal: "base", large: "code-interpreter-v1" };
 /** Long enough for a slow install. A call sets a shorter time when it's done. */
 const AWAKE_MS = 600_000;
 /** E2B deletes a machine that slept this long. The server is installed again if someone needs it later. */
@@ -36,22 +37,23 @@ const RETENTION_MS = 30 * 24 * 3_600_000;
 export function e2bMachines(apiKey: string): Machines {
   const wrap = (sandbox: Sandbox): Machine => ({
     id: sandbox.sandboxId,
-    async run(command, { env, timeoutMs }) {
+    async run(command, { env, timeoutMs, root }) {
       let output = "";
       const collect = (data: string) => void (output = (output + data).slice(-100_000));
-      const handle = await sandbox.commands.run(command, { background: true, envs: env, timeoutMs, onStdout: collect, onStderr: collect });
+      const handle = await sandbox.commands.run(command, { background: true, envs: env, timeoutMs, onStdout: collect, onStderr: collect, ...(root ? { user: "root" } : {}) });
       // A failing command rejects, but its exit code is on the handle then too.
       await handle.wait().catch((error: unknown) => {
         if (handle.exitCode === undefined) throw error;
       });
       return { exitCode: handle.exitCode ?? 0, output };
     },
-    async spawn(command, env) {
-      const handle = await sandbox.commands.run(command, { background: true, stdin: true, envs: env, timeoutMs: 0, retainOutput: false });
+    async spawn(command, env, root) {
+      const handle = await sandbox.commands.run(command, { background: true, stdin: true, envs: env, timeoutMs: 0, retainOutput: false, ...(root ? { user: "root" } : {}) });
       handle.wait().catch(() => undefined); // It only ends when it crashes, which isRunning finds out.
       await handle.disconnect();
       return handle.pid;
     },
+    kill: async (pid) => void (await sandbox.commands.kill(pid)),
     isRunning: async (pid) => (await sandbox.commands.list()).some((process) => process.pid === pid),
     async listen(pid, onStdout, onExit) {
       const handle = await sandbox.commands.connect(pid, { onStdout, timeoutMs: 0, retainOutput: false });

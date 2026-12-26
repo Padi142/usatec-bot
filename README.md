@@ -156,9 +156,14 @@ it, and sees the results, so only connect accounts you want to share.
   https://github.com/owner/some-mcp`. The bot works out from the docs how to install and start one, and runs it in
   an E2B sandbox of its own, so this needs `E2B_API_KEY`. Keys it needs can come with the message. Installing takes
   from a few seconds to some minutes, and later calls about a second. The sandbox sleeps after 2 minutes without use
-  and costs $0.11 per hour while awake, or $0.33 for a server that needs more memory. What the server keeps in memory
+  and costs $0.11 per hour while awake, or $0.13 for a server that needs more memory. What the server keeps in memory
   survives sleeping. After 30 days without use it's installed again when someone needs it. There can be 10 of them.
-  Sites that block data centers, like Alza, block these servers too.
+  Sites that block data centers, like Alza, block these servers too, unless they use the proxy.
+- **The proxy** is optional and off for every server until someone asks: "turn on the proxy for alza". Then that server's web
+  traffic goes through a home connection, and "turn it off" ends that. Only servers from GitHub can use it. It needs a proxy
+  behind [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/) for TCP and a service token: `PROXY_HOST`,
+  `PROXY_TOKEN_ID` and `PROXY_TOKEN_SECRET`. The token ends up in the sandbox next to the server's code, so the proxy itself has to limit
+  which sites it lets through.
 - Ask the bot to disconnect a server to delete its credentials. They're stored unencrypted in the
   `agent-data` volume, so keep its backups private.
 
