@@ -225,6 +225,7 @@ def _merge(spans: list[Span]) -> list[Span]:
 # Characters signal-cli-rest-api's styled parser treats as markup.
 _MARKUP_CHARS = set("*`|~")
 _ESCAPE = "\\"
+_ESCAPED_RE = re.compile(r"\\([*`|~])")
 # Invisible separator for spots where that parser would otherwise misread the markup.
 _ZWSP = "​"
 # Outer to inner; "*" markers go innermost so their opening and closing runs stay apart.
@@ -232,12 +233,19 @@ _MARKER_ORDER = (Style.SPOILER, Style.STRIKETHROUGH, Style.MONOSPACE, Style.BOLD
 
 
 def to_styled_markup(spans: list[Span]) -> str:
+    """The markup of styled(), without the text it turns into."""
+    return styled(spans)[0]
+
+
+def styled(spans: list[Span]) -> tuple[str, str]:
     """Write spans in the markup signal-cli-rest-api parses when text_mode is "styled".
 
     Each span is wrapped in its own markers, and literal markup characters are escaped.
     That parser joins "*" next to "*" (and "|" next to "|") into one token, even across an
     escape, and a literal backslash escapes the marker after it. A zero-width space goes
     between the two wherever that would happen.
+
+    Returns the markup and the text people see, which is what positions in a message refer to.
     """
     pieces: list[tuple[str, bool]] = []  # (text, is_marker)
     for span in spans:
@@ -250,13 +258,17 @@ def to_styled_markup(spans: list[Span]) -> str:
         pieces += [(m, True) for m in reversed(markers)]
 
     out: list[str] = []
+    seen: list[str] = []
     prev: tuple[str, bool] | None = None
     for text, is_marker in pieces:
         if prev is not None and (is_marker or prev[1]) and _would_merge(prev, (text, is_marker)):
             out.append(_ZWSP)
+            seen.append(_ZWSP)
         out.append(text)
+        if not is_marker:
+            seen.append(_ESCAPED_RE.sub(r"\1", text))
         prev = (text, is_marker)
-    return "".join(out)
+    return "".join(out), "".join(seen)
 
 
 def _would_merge(prev: tuple[str, bool], nxt: tuple[str, bool]) -> bool:

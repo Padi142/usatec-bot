@@ -91,9 +91,10 @@ class LiveReply:
             self.on_sent(timestamp)
         return timestamp is not None
 
-    async def finish(self, text: str, send_new: Callable[[], Awaitable[object]], *, attachments: bool = False, quiet: bool = False) -> None:
+    async def finish(self, text: str, send_new: Callable[[], Awaitable[object]], *, as_new: bool = False, quiet: bool = False) -> None:
         """Turn the status into the final text, or send that with send_new and mark the status as done.
 
+        as_new is for what an edit can't do: add pictures, or notify the people it mentions.
         quiet is for a text that nobody has to be notified of, however long it took.
         """
         self._ended.set()
@@ -101,7 +102,7 @@ class LiveReply:
             await self._updates  # an edit that's on its way has to arrive first
         if (
             self._timestamp is not None
-            and not attachments
+            and not as_new
             and (quiet or self._took() <= MAX_EDITED_ANSWER_SECONDS)
             and len(text.encode()) <= MAX_EDITED_ANSWER_BYTES
             and await self._post(text)

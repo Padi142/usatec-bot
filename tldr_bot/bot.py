@@ -3,7 +3,7 @@ import logging
 import random
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -69,6 +69,8 @@ from .signal_api import (
     GroupReaction,
     SignalClient,
     Sticker,
+    Tag,
+    find_tags,
     parse_event,
     public_name,
     render_mentions,
@@ -484,6 +486,8 @@ class TldrBot:
         self.kachna = kachna or KachnaClient()
         self.agent = agent
         self.own_uuid = own_uuid
+        # Names of group members by UUID, from Signal. Also of those who never wrote anything.
+        self._member_names: dict[str, str] = {}
         self._pending_questions = 0
         # (group id, timestamp) of a message being answered and every version of the bot's status, to the
         # work on it, so that a ❌ on any of them can stop it.
@@ -511,6 +515,7 @@ class TldrBot:
         self._spawn(self.announce_updates())
         self._spawn(self.announce_shabbat())
         self._spawn(self.convert_webp_stickers())
+        self._spawn(self._learn_names())
         if self.agent is not None:
             self._spawn(self.deliver_outbox())
         async for payload in self.signal.events():
@@ -518,6 +523,32 @@ class TldrBot:
                 self.handle(payload)
             except Exception:
                 log.exception("Failed to handle payload: %.500s", payload)
+
+    async def _learn_names(self) -> None:
+        """Look up who's in the allowed groups, so that mentions of people who never wrote anything get a name."""
+        while not self.signal.connected:
+            await asyncio.sleep(1)
+        for group_id in self.cfg.allowed_groups:
+            await self._members(group_id)
+
+    async def _members(self, group_id: str) -> dict[str, str]:
+        """The names of a group's members by UUID. Never raises: without them, nobody gets tagged."""
+        try:
+            members = await self.signal.members(group_id)
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as e:
+            log.warning("Looking up the members of a group failed: %s", type(e).__name__)
+            return {}
+        self._member_names |= members
+        return members
+
+    async def _tags(self, group_id: str, text: str) -> list[Tag]:
+        """The members that text names as @Name, to notify them."""
+        return find_tags(text, await self._members(group_id)) if "@" in text else []
+
+    def _display_name(self, sender_id: str) -> str | None:
+        name = self.store.display_name(sender_id)
+        # Someone without a name is stored under their number.
+        return name if name and public_name(name) == name else self._member_names.get(sender_id)
 
     async def announce_updates(self) -> None:
         """Tell the allowed groups what changed since the version they last heard about. Never raises."""
@@ -637,7 +668,7 @@ class TldrBot:
             # Normalize once for every parser. Render mentions first so their offsets stay valid.
             command_text = normalize_command(event.text)
             command_body = normalize_command(
-                render_mentions(event.body or "", event.mentions, self.store.display_name)
+                render_mentions(event.body or "", event.mentions, self._display_name)
             )
 
         match event:
@@ -647,7 +678,7 @@ class TldrBot:
                 self._handle_reaction(event)
             case GroupEdit():
                 # Only the text changes: a picture description stays with the message.
-                text = render_mentions(event.text, event.mentions, self.store.display_name)
+                text = render_mentions(event.text, event.mentions, self._display_name)
                 self.store.edit(event.group_id, event.sender_id, event.target_timestamp, text)
             case GroupMessage() if is_macka_command(command_text):
                 log.info("/macka from %s in group %s", event.sender_name, event.group_id)
@@ -694,7 +725,7 @@ class TldrBot:
                 # The body, so a /tldr sent as a reply or with a picture still counts as one.
                 command = parse_command(command_body)
                 if command is None:
-                    text = render_mentions(event.text, event.mentions, self.store.display_name)
+                    text = render_mentions(event.text, event.mentions, self._display_name)
                     message = ChatMessage(event.group_id, event.sender_id, event.sender_name, event.timestamp, text)
                     # A redelivered message was already described, judged and considered for a reply.
                     if self.store.add(message):
@@ -734,6 +765,7 @@ class TldrBot:
         markdown: bool = False,
         edit_timestamp: int | None = None,
         conversation: bool = False,
+        tags: Sequence[Tag] = (),
     ) -> int | None:
         """Reply to a group message, quoting it. markdown=True (for LLM output) shows its Markdown as Signal styles.
 
@@ -753,6 +785,7 @@ class TldrBot:
             sticker=sticker,
             markdown=markdown,
             **({"edit_timestamp": edit_timestamp} if edit_timestamp is not None else {}),
+            **({"tags": tags} if tags else {}),
         )
         if timestamp is None:
             return None
@@ -1251,7 +1284,7 @@ class TldrBot:
     async def _judged_text(self, msg: GroupMessage) -> str | None:
         """What the decision model reads: the typed text, or a sticker's emoji on its own."""
         if msg.body:
-            return render_mentions(msg.body, msg.mentions, self.store.display_name)[:MAX_MESSAGE_CHARS]
+            return render_mentions(msg.body, msg.mentions, self._display_name)[:MAX_MESSAGE_CHARS]
         if msg.sticker is None or self.stickers is None:
             return None
         try:
@@ -1448,7 +1481,7 @@ class TldrBot:
             mentions = [
                 replace(m, uuid="", fallback=BOT_NAME) if self._is_bot(m.uuid, m.number) else m for m in msg.mentions
             ]
-            question = render_mentions(msg.body or "", mentions, self.store.display_name).strip()
+            question = render_mentions(msg.body or "", mentions, self._display_name).strip()
         else:
             question = asked
         question = question or f"@{BOT_NAME}"  # just a picture, or a command in reply to something
@@ -1510,10 +1543,11 @@ class TldrBot:
 
     async def _finish(
         self, msg: GroupMessage, live: LiveReply, text: str, images: list[tuple[str, bytes]] | None = None,
+        tags: Sequence[Tag] = (),
     ) -> None:
         """Send the final reply, in place of the status message where possible."""
         await live.finish(
-            text, lambda: self.reply(msg, text, attachments=images, markdown=True), attachments=bool(images),
+            text, lambda: self.reply(msg, text, attachments=images, markdown=True, tags=tags), as_new=bool(images or tags),
         )
 
     async def _request_approval(self, msg: GroupMessage, approval_id: str, action: str) -> None:
@@ -1583,8 +1617,9 @@ class TldrBot:
                 group_id, message.approval_id, message.text, lambda text: self.signal.send_group(group_id, text),
             )
         images = await asyncio.to_thread(sendable_pictures, message.images)
+        tags = await self._tags(group_id, message.text)
         timestamp = await self.signal.send_group(
-            group_id, message.text, attachments=images or None, markdown=message.markdown,
+            group_id, message.text, attachments=images or None, markdown=message.markdown, **({"tags": tags} if tags else {}),
         )
         # Signal took it, or this would have raised. So it counts as posted even without a timestamp.
         if timestamp is not None:
@@ -1642,7 +1677,7 @@ class TldrBot:
         quote = msg.quote
         if quote is None:
             return None
-        text = render_mentions(quote.text, quote.mentions, self.store.display_name)
+        text = render_mentions(quote.text, quote.mentions, self._display_name)
         picture = self.store.picture(msg.group_id, quote.author_ids, quote.timestamp) or next(
             (p for a in quote.author_ids if (p := self._question_pictures.get((msg.group_id, a, quote.timestamp)))), None,
         )
@@ -1682,7 +1717,8 @@ class TldrBot:
         # The agent falls back to its default when a model is down or can't use tools.
         note = f"{model} didn't work, so I used {answer.model}" if answer.model != model else f"using {model}" if is_choice else None
         images = await asyncio.to_thread(sendable_pictures, answer.images)
-        await self._finish(msg, live, format_answer(answer, note), images or None)
+        text = format_answer(answer, note)
+        await self._finish(msg, live, text, images or None, await self._tags(msg.group_id, text))
         await self._send_notices(msg, answer.notices)
 
     async def _send_notices(self, msg: GroupMessage, notices: tuple[str, ...]) -> None:

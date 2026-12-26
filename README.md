@@ -85,6 +85,10 @@ A reply also passes on the message it replies to: its text and, for a picture, w
 it, up to 2000 characters together. The model is told it's context, not instructions. Its sender's name isn't
 included. Mentions show a name, or `@someone`, never a phone number.
 
+**It can tag people**, for example "tag Bob and ask him when he's coming" or in a reminder. Every `@Name` in its answers, reminders
+and job results that's the name of someone in the group becomes a real mention and notifies them. An answer with one always comes
+as a new message. If two people have the same name, neither is tagged.
+
 `/ask` and `/prompt` are shortcuts for a mention and do exactly the same. They can also pick a model for one
 question: `/ask glm-5.3 <question>`. The first word only counts as a model when `/model` lists one by that name, so
 `/ask python 3.15 changes?` asks about Python. Otherwise it's

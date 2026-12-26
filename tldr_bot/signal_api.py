@@ -5,14 +5,15 @@ import base64
 import json
 import logging
 import re
-from collections.abc import AsyncIterator, Callable
+import unicodedata
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from urllib.parse import parse_qs, urlsplit
 from dataclasses import dataclass, field
 
 import httpx
 import websockets
 
-from .text_styles import markdown_to_styled
+from .text_styles import markdown_to_styled, parse_markdown, styled
 
 log = logging.getLogger(__name__)
 
@@ -242,6 +243,10 @@ def public_name(name: str) -> str:
     return UNKNOWN_MENTION if _IDENTIFIER_RE.fullmatch(name.strip()) else name
 
 
+# What isn't part of a word at the end of a name, mostly emojis.
+_NAME_END_RE = re.compile(r"[^\w.)]+$")
+
+
 def mention_name(mention: Mention, name_for: Callable[[str], str | None]) -> str:
     """A mentioned person's display name, or UNKNOWN_MENTION. Never a phone number or UUID.
 
@@ -287,11 +292,62 @@ def sent_timestamp(response: object) -> int | None:
         return None
 
 
-def _message(text: str, markdown: bool) -> dict[str, str]:
+@dataclass(frozen=True)
+class Tag:
+    """Where a text names a group member as @Name, to send as a mention that notifies them."""
+    start: int
+    end: int
+    member_id: str
+
+
+def find_tags(text: str, members: Mapping[str, str]) -> list[Tag]:
+    """Every @Name of a member in text. members maps their ids to their names.
+
+    The case doesn't matter, nor do emojis at the end of a name. A name that several members have is left alone.
+    """
+    ids: dict[str, str | None] = {}  # None when it's ambiguous
+    full = [(name, member_id) for member_id, name in members.items()]
+    # Full names first, so that "vít" is the one called just that, and not also "vít 💅".
+    for names in (full, [(_NAME_END_RE.sub("", name), member_id) for name, member_id in full]):
+        found: dict[str, str | None] = {}
+        for name, member_id in names:
+            key = unicodedata.normalize("NFC", name).strip().lower()
+            if key:
+                found[key] = member_id if found.get(key, member_id) == member_id else None
+        ids = found | ids
+    if not ids:
+        return []
+    names_re = "|".join(re.escape(name) for name in sorted(ids, key=len, reverse=True))
+    # Not in addresses, like bob@example.com or https://example.com/@bob.
+    matches = re.finditer(rf"(?<![\w/=])@({names_re})(?!\w)", text, re.IGNORECASE)
+    return [Tag(m.start(), m.end(), member_id) for m in matches if (member_id := ids.get(m[1].lower()))]
+
+
+# Stand-ins for tags while Markdown is parsed: one private character each, which no text needs.
+_FIRST_STAND_IN = 0xE000
+_STAND_IN_RE = re.compile("[\ue000-\uf8ff]")
+
+
+def _message(text: str, markdown: bool, tags: Sequence[Tag] = ()) -> dict[str, object]:
     """The /v2/send fields for text. The mode is always set, so the server's default doesn't matter."""
-    if markdown:
-        return {"message": markdown_to_styled(text), "text_mode": "styled"}
-    return {"message": text, "text_mode": "normal"}
+    if not tags:
+        return {"message": markdown_to_styled(text) if markdown else text, "text_mode": "styled" if markdown else "normal"}
+    parts: list[str] = []
+    end = 0
+    for i, tag in enumerate(tags):
+        parts += [_STAND_IN_RE.sub("", text[end : tag.start]), chr(_FIRST_STAND_IN + i)]
+        end = tag.end
+    text = "".join(parts) + _STAND_IN_RE.sub("", text[end:])
+    message, seen = styled(parse_markdown(text)) if markdown else (text, text)
+    return {
+        "message": _STAND_IN_RE.sub(MENTION_PLACEHOLDER, message),
+        "text_mode": "styled" if markdown else "normal",
+        # Signal counts in UTF-16 code units, where an emoji takes two.
+        "mentions": [
+            {"start": len(seen[: m.start()].encode("utf-16-le")) // 2, "length": 1, "author": tags[ord(m[0]) - _FIRST_STAND_IN].member_id}
+            for m in _STAND_IN_RE.finditer(seen)
+        ],
+    }
 
 
 class SignalClient:
@@ -339,6 +395,7 @@ class SignalClient:
         sticker: Sticker | None = None,
         markdown: bool = False,
         edit_timestamp: int | None = None,
+        tags: Sequence[Tag] = (),
     ) -> int | None:
         """Send a group message and return its timestamp. attachments are (content type, data) pairs.
 
@@ -347,11 +404,12 @@ class SignalClient:
 
         A sticker has to be from a pack the account has installed. With markdown (for LLM output),
         text's Markdown is shown as Signal text styles; by default text is sent exactly as written.
+        tags, from find_tags(text, ...), become mentions, which notify people.
         """
         body: dict = {
             "number": self.number,
             "recipients": [to_rest_group_id(group_id)],
-            **_message(text, markdown),
+            **_message(text, markdown, tags),
         }
         if sticker:
             body["sticker"] = f"{sticker.pack_id}:{sticker.sticker_id}"
@@ -374,6 +432,25 @@ class SignalClient:
             return sent_timestamp(resp.json())
         except ValueError:
             return None
+
+    async def members(self, group_id: str) -> dict[str, str]:
+        """The names of a group's other members by their UUID, without those whose name isn't known."""
+        group = await self._http.get(f"/v1/groups/{self.number}/{to_rest_group_id(group_id)}")
+        contacts = await self._http.get(f"/v1/contacts/{self.number}", params={"all_recipients": "true"})
+        group.raise_for_status()
+        contacts.raise_for_status()
+        # UUIDs, or numbers of people who share theirs. A group the account isn't in comes back as null.
+        in_group = set((group.json() or {}).get("members") or [])
+        names: dict[str, str] = {}
+        for contact in contacts.json():
+            uuid, number = contact.get("uuid"), contact.get("number")
+            if not uuid or number == self.number or not in_group & {uuid, number}:
+                continue
+            profile = contact.get("profile") or {}
+            name = " ".join(part for part in (profile.get("given_name"), profile.get("lastname")) if part).strip()
+            if name and public_name(name) == name:
+                names[uuid] = name
+        return names
 
     async def install_sticker_pack(self, pack_id: str, pack_key: str) -> None:
         """Install a pack, so the account can send its stickers. signal-cli downloads it first."""

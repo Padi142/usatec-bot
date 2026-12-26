@@ -25,7 +25,7 @@ PY = Source("Python", "https://www.python.org/downloads/")
 
 
 class FakeAgent:
-    def __init__(self, error=None, search=True, action=None, notices=(), images=(), statuses=()):
+    def __init__(self, error=None, search=True, action=None, notices=(), images=(), statuses=(), answer="Python 3.15 is out."):
         self.questions = []
         self.contexts = []
         self.runs = []  # each question's run and the one it's about
@@ -36,6 +36,7 @@ class FakeAgent:
         self.search = search
         self.action = action  # what it asks the group to confirm before it answers
         self.extras = {"notices": notices, "images": images}
+        self.answer = answer
         self.statuses = statuses  # what it says it's doing, a moment apart
         self.falls_back_to = None  # the model it answers with instead of the one it was asked for
         self.decisions = []
@@ -61,7 +62,7 @@ class FakeAgent:
         if self.action is not None:
             await on_approval("approval-1", self.action)
             await self.decided.wait()
-        return AskAnswer("Python 3.15 is out.", (PY,), self.search, self.falls_back_to or model, **self.extras)
+        return AskAnswer(self.answer, (PY,), self.search, self.falls_back_to or model, **self.extras)
 
     async def decide(self, approval_id, approved):
         self.decisions.append((approval_id, approved))

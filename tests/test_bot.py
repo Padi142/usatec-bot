@@ -741,6 +741,10 @@ class FakeSignal:
         self.direct = []
         self.reactions = []
         self.files = {}  # attachment id -> contents; others fail to download
+        self.names = {}  # group members by UUID
+
+    async def members(self, group_id):
+        return self.names
 
     async def attachment(self, attachment_id, max_bytes):
         if attachment_id not in self.files:
