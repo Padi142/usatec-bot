@@ -6,6 +6,7 @@ import pytest
 
 from tests.test_bot import GROUP, envelope, finish_tasks, group_data, make_bot, quote, send_command, send_reply
 from tldr_bot import ask as ask_module
+from tldr_bot import live_reply
 from tldr_bot.ask import (
     AgentClient,
     AgentError,
@@ -24,7 +25,7 @@ PY = Source("Python", "https://www.python.org/downloads/")
 
 
 class FakeAgent:
-    def __init__(self, error=None, search=True, action=None, notices=(), images=()):
+    def __init__(self, error=None, search=True, action=None, notices=(), images=(), statuses=()):
         self.questions = []
         self.contexts = []
         self.senders = []
@@ -33,15 +34,19 @@ class FakeAgent:
         self.search = search
         self.action = action  # what it asks the group to confirm before it answers
         self.extras = {"notices": notices, "images": images}
+        self.statuses = statuses  # what it says it's doing, a moment apart
         self.decisions = []
         self.decided = asyncio.Event()
         self.gate: asyncio.Event | None = None  # set to make asks hang until it's set
 
-    async def ask(self, question, model, context=None, *, sender=None, picture=None, on_approval=None):
+    async def ask(self, question, model, context=None, *, sender=None, picture=None, on_approval=None, on_status=None):
         self.questions.append((question, model))
         self.contexts.append(context)
         self.senders.append(sender)
         self.pictures.append(picture)
+        for status in self.statuses:
+            on_status(status)
+            await asyncio.sleep(0.02)
         if self.gate is not None:
             await self.gate.wait()
         if self.error:
@@ -181,7 +186,9 @@ async def test_agent_client_keeps_the_agents_report():
 async def test_agent_client_passes_on_approvals_and_decisions():
     def handler(request):
         if request.url.path == "/ask":
-            return ndjson({"type": "approval", "id": "a1", "action": "Buy cheese"}, {"type": "answer", "answer": "Done"})
+            return ndjson(
+                {"type": "status", "status": "Shopping"},
+                {"type": "approval", "id": "a1", "action": "Buy cheese"}, {"type": "answer", "answer": "Done"})
         assert request.url.path == "/approvals/a1"
         return httpx.Response(200 if json.loads(request.content) == {"approved": True} else 404)
 
@@ -190,7 +197,10 @@ async def test_agent_client_passes_on_approvals_and_decisions():
     async def on_approval(approval_id, action):
         asked.append((approval_id, action))
 
-    assert (await client(handler).ask("q", "m", on_approval=on_approval)).answer == "Done"
+    statuses = []
+    answer = await client(handler).ask("q", "m", on_approval=on_approval, on_status=statuses.append)
+    assert answer.answer == "Done"
+    assert statuses == ["Shopping"]
     assert asked == [("a1", "Buy cheese")]
     assert await client(handler).decide("a1", True) is True
     assert await client(handler).decide("a1", False) is False
@@ -571,7 +581,9 @@ async def test_screenshots_and_notices_come_with_the_answer():
     bot = mention_bot(images=(b"JPEG",), notices=("🔑 sign in at https://a.example/?a_b_c=*1*",))
     bot.handle(envelope(group_data("\ufffc connect it", ts=1, mentions=[bot_mention()])))
     await finish_tasks(bot)
-    answer, notice = bot.signal.sent[-2:]
+    # An edit can't add pictures, so the answer is a message of its own.
+    _, answer, done, notice = bot.signal.sent
+    assert done[1] == "✅ Done, see below"
     assert answer[2]["attachments"] == [("image/jpeg", b"JPEG")]
     # Markdown would eat the link's underscores and asterisks.
     assert notice[1].endswith("https://a.example/?a_b_c=*1*")
@@ -585,3 +597,71 @@ def test_account_uuid(tmp_path):
     (tmp_path / "data" / "accounts.json").write_text(json.dumps(accounts))
     assert account_uuid(tmp_path, "+420999") == "uuid-bot"
     assert account_uuid(tmp_path, "+420000") is None
+
+
+# --- the live status ------------------------------------------------------------
+
+def fast_updates(monkeypatch):
+    monkeypatch.setattr(live_reply, "FIRST_GAP", 0.001)
+    monkeypatch.setattr(live_reply, "GAP_GROWTH", 1)
+
+
+async def ask_by_mention(bot):
+    bot.handle(envelope(group_data("\ufffc cheese?", ts=1, mentions=[bot_mention()])))
+    await finish_tasks(bot)
+    return [(text, kwargs.get("edit_timestamp")) for _, text, kwargs in bot.signal.sent]
+
+
+ANSWER = "Python 3.15 is out.\n\nSources:\n- https://www.python.org/downloads/"
+
+
+async def test_the_reply_is_there_at_once_and_turns_into_the_answer(monkeypatch):
+    fast_updates(monkeypatch)
+    bot = mention_bot(statuses=("🔎 Searching", "🔌 Using linear"))
+    # Every edit names the version before it.
+    assert await ask_by_mention(bot) == [
+        ("💭 Thinking…", None), ("🔎 Searching", 10_001), ("🔌 Using linear", 10_002), (ANSWER, 10_003),
+    ]
+    # Without the quote, an edit would remove it.
+    assert {kwargs["quote_timestamp"] for _, _, kwargs in bot.signal.sent} == {1}
+
+
+async def test_a_quick_answer_skips_statuses_that_nobody_would_have_read():
+    assert await ask_by_mention(mention_bot(statuses=("🔎 Searching",))) == [("💭 Thinking…", None), (ANSWER, 10_001)]
+
+
+async def test_a_slow_answer_is_a_message_of_its_own(monkeypatch):
+    monkeypatch.setattr(live_reply, "MAX_EDITED_ANSWER_SECONDS", -1)
+    assert await ask_by_mention(mention_bot()) == [("💭 Thinking…", None), (ANSWER, None), ("✅ Done, see below", 10_001)]
+
+
+async def test_status_edits_stay_below_signals_limit(monkeypatch):
+    fast_updates(monkeypatch)
+    sent = await ask_by_mention(mention_bot(statuses=[f"Step {i}" for i in range(20)]))
+    assert sum(edited is not None for _, edited in sent) == live_reply.MAX_STATUS_EDITS + 1
+    assert sent[-1][0] == ANSWER
+
+
+async def test_an_answer_survives_a_failed_status_message():
+    bot = mention_bot()
+    send = bot.signal.send_group
+    failures = [httpx.ConnectError("down")]
+
+    async def flaky(*args, **kwargs):
+        if failures:
+            raise failures.pop()
+        return await send(*args, **kwargs)
+
+    bot.signal.send_group = flaky
+    assert await ask_by_mention(bot) == [(ANSWER, None)]
+
+
+async def test_a_waiting_mention_says_so():
+    bot = mention_bot()
+    bot.agent.gate = asyncio.Event()
+    for ts in (1, 2):
+        bot.handle(envelope(group_data("\ufffc hi", ts=ts, mentions=[bot_mention()])))
+    await asyncio.sleep(0.01)
+    assert [text for _, text, _ in bot.signal.sent] == ["💭 Thinking…", "⏳ Finishing something else first…"]
+    bot.agent.gate.set()
+    await finish_tasks(bot)

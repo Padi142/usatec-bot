@@ -81,6 +81,9 @@ class AskAnswer:
 # Called with an approval's id and what the agent wants to do, for the group to confirm.
 OnApproval = Callable[[str, str], Awaitable[None]]
 
+# Called with what the agent is doing right now, in a few words.
+OnStatus = Callable[[str], None]
+
 AgentErrorCode = Literal["unavailable", "tools_unsupported", "timeout", "busy", "failed"]
 
 
@@ -119,6 +122,7 @@ class AgentClient:
         sender: str | None = None,
         picture: str | None = None,
         on_approval: OnApproval | None = None,
+        on_status: OnStatus | None = None,
     ) -> AskAnswer:
         """The agent's answer. Raises AgentError.
 
@@ -142,6 +146,8 @@ class AgentClient:
                     match event.get("type"):
                         case "approval" if on_approval is not None:
                             await on_approval(str(event.get("id")), str(event.get("action")))
+                        case "status" if on_status is not None:
+                            on_status(str(event.get("status")))
                         case "answer":
                             return _answer(event, model)
                         case "error":

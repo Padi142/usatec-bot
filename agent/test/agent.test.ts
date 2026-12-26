@@ -137,6 +137,19 @@ describe("createAsk", () => {
     expect(prompts[2]?.messages[1]?.text).toBe("Noted.");
   });
 
+  it("says what it's doing, without keys or a page's line breaks", async () => {
+    const statuses: string[] = [];
+    const calls = [
+      { toolName: "mcp_call", input: { server: "linear", tool: "list\nissues", arguments: { secret: "x" } } },
+      { toolName: "fetch", input: { url: "http://10.0.0.1/private?q=1" } },
+      { toolName: "forget", input: { id: 1 } },
+      { toolName: "mcp_tools", input: { server: "ghp_0123456789abcdefghij" } },
+    ];
+    const ask = createAsk(configure(), scripted(...calls.map((call) => toolCalls([call])), answer("Done.")).model);
+    await ask({ question: "q" }, { onStatus: (status) => statuses.push(status) });
+    expect(statuses).toEqual(["🔌 Using linear: list issues", "🌐 Reading 10.0.0.1", "🔌 Looking at what [key] can do"]);
+  });
+
   it("doesn't save keys people sent, whether a tool got them or not", async () => {
     const config = configure();
     const ask = createAsk(config, scripted(answer("Which server is abc123def456 for?")).model);

@@ -3,6 +3,7 @@
  *
  *   POST /ask {question, sender?, picture?, quote?: {text?, raw?, picture?}, model?}
  *     -> 200 with one JSON object per line, as things happen:
+ *        {type: "status", status}  what it's doing right now, for people who wait
  *        {type: "approval", id, action}  the group has to confirm this, see below
  *        {type: "answer", answer, sources: [{title, url}], search, model, notices, images}
  *        {type: "error", error, report, notices}  tools_unsupported, model_error, empty_answer or timeout
@@ -109,7 +110,11 @@ export function createHandler(ask: Ask, { defaultModel, ...capabilities }: Capab
         emit({ type: "approval", id, action });
       });
     try {
-      const answer = await ask(parsed.data, { signal: abort.signal, approve });
+      const answer = await ask(parsed.data, {
+        signal: abort.signal,
+        approve,
+        onStatus: (status) => emit({ type: "status", status }),
+      });
       console.log(`ask ok model=${answer.model} sources=${answer.sources.length} ms=${Date.now() - started}`);
       emit({ type: "answer", ...answer });
     } catch (err) {

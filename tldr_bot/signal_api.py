@@ -338,8 +338,12 @@ class SignalClient:
         attachments: list[tuple[str, bytes]] | None = None,
         sticker: Sticker | None = None,
         markdown: bool = False,
+        edit_timestamp: int | None = None,
     ) -> int | None:
         """Send a group message and return its timestamp. attachments are (content type, data) pairs.
+
+        edit_timestamp makes it an edit of the bot's message with that timestamp. To edit it again, use
+        the timestamp this returns. An edit without the quote removes it.
 
         A sticker has to be from a pack the account has installed. With markdown (for LLM output),
         text's Markdown is shown as Signal text styles; by default text is sent exactly as written.
@@ -351,6 +355,8 @@ class SignalClient:
         }
         if sticker:
             body["sticker"] = f"{sticker.pack_id}:{sticker.sticker_id}"
+        if edit_timestamp is not None:
+            body["edit_timestamp"] = edit_timestamp
         if attachments:
             body["base64_attachments"] = [
                 f"data:{content_type};base64,{base64.b64encode(data).decode()}"

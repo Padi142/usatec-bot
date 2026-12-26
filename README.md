@@ -76,6 +76,11 @@ A message can have up to 4000 characters.
 **It only sees messages that mention it**, and the message they reply to. Like commands, those aren't
 stored for `/tldr`. The agent never gets the rest of the chat, and has no way to ask for it.
 
+It replies at once and keeps editing that message to say what it's doing, like "🔎 Searching for…" or
+"🔌 Using linear…". Then the message turns into the answer. After more than 30 seconds, or with a long
+answer or screenshots, the answer comes as a message of its own, because an edit may not notify
+anyone. Signal's apps only allow about 10 edits, so the updates get rarer the longer it takes.
+
 `/ask <question>` does the same without a mention. `/ask glm-5.3 <question>` uses that model for one
 question. The first word only counts as a model when `/model` lists one by that name, so
 `/ask python 3.15 changes?` asks about Python with the default model, `ASK_MODEL` (by default the

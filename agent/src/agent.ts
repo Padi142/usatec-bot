@@ -9,6 +9,7 @@ import { describeFacts, memoryTools } from "./memory.js";
 import { hideKeys, redact } from "./redact.js";
 import type { Run } from "./run.js";
 import { runCodeTool, SandboxSession, type Runner } from "./sandbox.js";
+import { describeTool, WAITING_STATUS } from "./status.js";
 import type { Store } from "./store.js";
 import { citationKey, fetchTool, findUrls, SourceLog, webSearchTool, type Source } from "./tools.js";
 import { toolOutputError, Trace } from "./trace.js";
@@ -63,6 +64,8 @@ export type AskOptions = {
   signal?: AbortSignal;
   /** Ask the group to confirm an action, for at most this long. Without it, nothing that needs confirming is done. */
   approve?: (action: string, timeLeftMs: number) => Promise<boolean>;
+  /** Hears what the agent is doing, for people who wait. */
+  onStatus?: (status: string) => void;
 };
 
 /** Failures the bot tells apart. Anything else is a plain model error. */
@@ -232,7 +235,7 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
 
   const { store, mcp, browserURL } = config;
 
-  return async (request, { signal, approve = async () => false } = {}) => {
+  return async (request, { signal, approve = async () => false, onStatus = () => undefined } = {}) => {
     const { question, quote, sender = "Someone", model: slug } = request;
     const modelId = slug ?? config.defaultModel;
     const log = new SourceLog();
@@ -245,6 +248,7 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
       // Not longer than leaves time to answer, or waiting would end in a timeout.
       approve: async (action) => {
         const left = TOTAL_TIMEOUT_MS - ANSWER_TIME_MS - trace.elapsed();
+        if (left > 0) onStatus(WAITING_STATUS);
         const approved = left > 0 && (await approve(action, left));
         if (approved) run.confirmed.push(action);
         return approved;
@@ -284,7 +288,11 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
       onLanguageModelCallStart: () => trace.start({ kind: "model" }),
       onLanguageModelCallEnd: ({ finishReason, usage, performance }) =>
         trace.modelEnd(performance.responseTimeMs, finishReason, usage),
-      onToolExecutionStart: ({ toolCall }) => trace.start({ kind: "tool", name: toolCall.toolName }),
+      onToolExecutionStart: ({ toolCall }) => {
+        trace.start({ kind: "tool", name: toolCall.toolName });
+        const status = describeTool(toolCall.toolName, toolCall.input);
+        if (status !== undefined) onStatus(hideKeys(hideAll(status, run.secrets)));
+      },
       onToolExecutionEnd: ({ toolCall, toolExecutionMs, toolOutput }) =>
         trace.toolEnd(toolCall.toolName, toolExecutionMs, toolOutputError(toolOutput)),
     });

@@ -32,6 +32,7 @@ from .features import (
     parse_feature_command,
 )
 from .kachna import KachnaClient, KachnaError, format_kachna, parse_kachna_command
+from .live_reply import LiveReply
 from .llm import QUICK_TIMEOUT, LLMClient, LLMError, ModelInfo, ReplyContext
 from .reactions import (
     INSTRUCTIONS,
@@ -106,6 +107,8 @@ LOCAL_TZ = ZoneInfo("Europe/Prague")
 BOT_NAME = "Ušatec"
 # Reactions that confirm or refuse what the agent wants to do, in any skin tone.
 APPROVE_EMOJI = "👍"
+THINKING_STATUS = "💭 Thinking…"
+QUEUED_STATUS = "⏳ Finishing something else first…"
 DECLINE_EMOJI = "👎"
 
 SLEEP_REPLY_TEXT = "PADEJ SPAT"
@@ -735,8 +738,11 @@ class TldrBot:
         attachments: list[tuple[str, bytes]] | None = None,
         sticker: Sticker | None = None,
         markdown: bool = False,
+        edit_timestamp: int | None = None,
     ) -> int | None:
         """Reply to a group message, quoting it. markdown=True (for LLM output) shows its Markdown as Signal styles.
+
+        edit_timestamp edits an earlier reply to the same message instead.
 
         Returns the reply's timestamp, or None if Signal didn't confirm it.
         """
@@ -749,6 +755,7 @@ class TldrBot:
             attachments=attachments,
             sticker=sticker,
             markdown=markdown,
+            **({"edit_timestamp": edit_timestamp} if edit_timestamp is not None else {}),
         )
         if timestamp is None:
             return None
@@ -1423,19 +1430,34 @@ class TldrBot:
             await self.reply(msg, "I have too many messages waiting already, try again in a bit.")
             return
         self._pending_mentions += 1
+        live = self._live_reply(msg)
         try:
+            await live.start(QUEUED_STATUS if self._mention_turn.locked() else THINKING_STATUS)
             async with self._mention_turn, asyncio.timeout(ask.ASK_TIMEOUT):
+                live.show(THINKING_STATUS)
                 picture = await self._picture_description(msg)
                 if picture is not None:
                     self._mention_pictures[(msg.group_id, msg.sender_id, msg.timestamp)] = picture
                     while len(self._mention_pictures) > MAX_MENTION_PICTURES:
                         del self._mention_pictures[next(iter(self._mention_pictures))]
-                await self._answer_ask(msg, question, self.cfg.ask_model, picture)
+                await self._answer_ask(msg, question, self.cfg.ask_model, live, picture)
         except TimeoutError:
             log.error("Answering a mention took over %ss", ask.ASK_TIMEOUT)
-            await self.reply(msg, _ask_error_reply(TimeoutError(), self.cfg.ask_model))
+            await self._finish(msg, live, _ask_error_reply(TimeoutError(), self.cfg.ask_model))
         finally:
             self._pending_mentions -= 1
+
+    def _live_reply(self, msg: GroupMessage) -> LiveReply:
+        # With Markdown, because the last edit is usually an answer. Status texts have none.
+        return LiveReply(lambda text, edited: self.reply(msg, text, markdown=True, edit_timestamp=edited))
+
+    async def _finish(
+        self, msg: GroupMessage, live: LiveReply, text: str, images: list[tuple[str, bytes]] | None = None,
+    ) -> None:
+        """Send the final reply, in place of the status message where possible."""
+        await live.finish(
+            text, lambda: self.reply(msg, text, attachments=images, markdown=True), attachments=bool(images),
+        )
 
     async def _request_approval(self, msg: GroupMessage, approval_id: str, action: str) -> None:
         """Ask the group to confirm what the agent wants to do. Anyone's reaction decides."""
@@ -1512,15 +1534,16 @@ class TldrBot:
             await self.reply(msg, f"I'm still working on another request with {busy}, try again once it's done.")
             return
         self._asks_running += 1
+        live = self._live_reply(msg)
         try:
             async with asyncio.timeout_at(deadline):
                 slug, question = await self._split_model(command.text, "/ask", ask.MODEL_SLUG_RE)
                 model = slug or self.cfg.ask_model
                 # The model may have got busy during the lookup, which _one_per_model checks again.
-                await self._one_per_model(msg, model, lambda: self._answer_ask(msg, question, model))
+                await self._one_per_model(msg, model, lambda: self._answer_ask(msg, question, model, live))
         except TimeoutError:
             log.error("/ask took over %ss", ask.ASK_TIMEOUT)
-            await self.reply(msg, _ask_error_reply(TimeoutError(), self.cfg.ask_model))
+            await self._finish(msg, live, _ask_error_reply(TimeoutError(), self.cfg.ask_model))
         finally:
             self._asks_running -= 1
 
@@ -1571,8 +1594,11 @@ class TldrBot:
         )
         return reply_context(quote.text, text, picture)
 
-    async def _answer_ask(self, msg: GroupMessage, question: str, model: str, picture: str | None = None) -> None:
+    async def _answer_ask(
+        self, msg: GroupMessage, question: str, model: str, live: LiveReply, picture: str | None = None,
+    ) -> None:
         assert self.agent is not None
+        await live.start(THINKING_STATUS)
         asked: list[str] = []
 
         async def on_approval(approval_id: str, action: str) -> None:
@@ -1583,14 +1609,14 @@ class TldrBot:
         try:
             answer = await self.agent.ask(
                 question, model, context=self._reply_context(msg), sender=public_name(msg.sender_name),
-                picture=picture, on_approval=on_approval,
+                picture=picture, on_approval=on_approval, on_status=live.show,
             )
         except AgentError as e:
             log.error("/ask with %s failed: %s", model, e)
             if e.report:
                 log.error("/ask report:\n%s", e.report)
             reply = _ask_error_reply(e, model)
-            await self.reply(msg, f"{reply}\n\n{e.report}" if e.report else reply)
+            await self._finish(msg, live, f"{reply}\n\n{e.report}" if e.report else reply)
             await self._send_notices(msg, e.notices)
             return
         finally:
@@ -1598,7 +1624,7 @@ class TldrBot:
             self._approvals = {k: v for k, v in self._approvals.items() if v not in asked}
         note = None if model == self.cfg.ask_model else model
         images = [("image/jpeg", image) for image in answer.images]
-        await self.reply(msg, format_answer(answer, note), attachments=images or None, markdown=True)
+        await self._finish(msg, live, format_answer(answer, note), images or None)
         await self._send_notices(msg, answer.notices)
 
     async def _send_notices(self, msg: GroupMessage, notices: tuple[str, ...]) -> None:
