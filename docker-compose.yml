@@ -62,7 +62,7 @@ services:
 
   # The /ask agent. It gets only what it needs: the LLM endpoint and the Exa and E2B keys, no Signal
   # volume and no other secrets. The bot sends it the message addressed to it and the sender's name.
-  # Its volume holds what it remembers and the credentials of the MCP servers people connected.
+  # Its volume holds what it remembers, reminders, background jobs and the credentials of the MCP servers people connected.
   agent:
     build:
       context: ./agent

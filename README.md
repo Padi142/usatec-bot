@@ -103,12 +103,32 @@ along with each question. "Forget our conversation" clears it. It also keeps sho
 "Bob is vegan", up to 3000 characters in total, and replies with a 🧠 line whenever it changes one. Ask
 what it remembers, or tell it to forget something.
 
+**Reminders and background jobs.** Just ask, in your own words. The bot posts a line with an ID, like S3
+or J4, whenever one is set up or cancelled, and never needs a 👍 for that.
+
+- `@Ušatec remind us on Friday at 18:00 to buy beer` posts that text at that time, once or repeating, at
+  most every hour. It says who asked for it, and needs no model when it's due.
+- `@Ušatec compare e-bikes under 40,000 Kč in the background` starts a job. The bot also starts one by
+  itself for work that clearly takes minutes. You can keep talking to it, and the result comes as a new
+  message.
+- `@Ušatec tell us the weather every morning at 8` starts such a job each time, at most every 6 hours.
+- `@Ušatec what's scheduled?` lists everything, and `@Ušatec cancel S3` cancels one. Anyone can.
+
+Times are in Prague, also when the clocks change. There can be 20 reminders and scheduled prompts
+together, and 5 jobs, which run one at a time for up to 15 minutes each. A job has the same tools as a
+mention and asks for a 👍 for the same things. It only sees the instructions the bot wrote for it, not
+the conversation, and it can't start jobs or reminders itself.
+
+They survive restarts. Whatever was due while the bot was down comes once it's back, only once however
+often it was missed, and says that it's late. In rare cases a message arrives twice. A job that a restart
+cut off isn't started again, since part of it may already be done: the bot says so, and you can ask again.
+
 **Web.** `EXA_API_KEY` adds web search. Without it, the bot can only open addresses it knows, and the
 reply says so. It can make any HTTP request, like curl, but only to public addresses on the default
 ports. That's checked at connect time and on every redirect, and it reads at most 2 MB.
 
 **Code.** With `E2B_API_KEY` it runs Python, JavaScript or bash in an [E2B](https://e2b.dev) sandbox.
-Each question gets its own, started when it's first needed and killed when the answer is ready. The
+Each question or job gets its own, started when it's first needed and killed when the answer is ready. The
 sandbox has internet access and no keys. A run has 5 minutes, and the model sees at most 4000
 characters of its output.
 
@@ -130,7 +150,7 @@ that usually means, the model's own error message, and a timeline of every model
 with how long each took, how many tokens it used, and any tool errors. The details leave out what the
 tools were given and which sites were visited.
 
-**What goes where.** The message, its sender's name, the bot's memory and what its tools return go to
+**What goes where.** The message, its sender's name, the bot's memory, reminders and jobs, and what its tools return go to
 e-INFRA, search terms to Exa and code to E2B. The agent's container has only those three keys and the
 MCP credentials, and isn't published on any port. Web pages are untrusted, and the model is told so,
 but one that tricks it could still get it to send something from the conversation elsewhere. That's
@@ -144,7 +164,8 @@ screenshots to its reply. Most actions run right away, filling in fields include
 page itself. If any of that changes before you react, it asks again. After a password, email or phone
 number was filled in, the page's other buttons ask too.
 
-Each question gets a fresh browser that closes with the answer, so nothing stays signed in. It can only
+Each question or job gets a fresh browser that closes with the answer, so nothing stays signed in. Two can
+be open at once, and a job gives its own up when questions need both. The browser can only
 reach public websites, and it runs in the `browser` container, which has no keys. That container turns
 off Docker's seccomp filter, because Chromium's own sandbox needs user namespaces, which the filter
 blocks. Some hosts block them too, for example Ubuntu 23.10 and later through AppArmor. The browser
