@@ -106,6 +106,8 @@ LOCAL_TZ = ZoneInfo("Europe/Prague")
 BOT_NAME = "Ušatec"
 # Reactions that confirm or refuse what the agent wants to do, in any skin tone.
 APPROVE_EMOJI = "👍"
+# A reply to the bot that starts with this word is for the others.
+SILENT_RE = re.compile(r"\s*silent\b", re.IGNORECASE)
 THINKING_STATUS = "💭 Thinking…"
 DECLINE_EMOJI = "👎"
 # Reactions that stop the bot from working on a message.
@@ -1393,10 +1395,12 @@ class TldrBot:
         """Whether a message mentions the bot, or replies with text or a picture to something it said.
 
         Not a reply to its cats, stickers or embedded posts: people talk about those with each other.
+        Nor one that starts with "silent".
         """
         return self._mentions_bot(msg) or (
             msg.quote is not None
             and bool(msg.body or msg.image)
+            and not SILENT_RE.match(msg.body or "")
             and self.store.is_conversation_message(msg.group_id, msg.quote.timestamp)
             and not self._is_own_message(msg)
         )

@@ -732,3 +732,16 @@ async def test_a_reply_to_a_running_answer_says_which_one_its_about():
     # Once it's done, there's nothing to look at any more.
     await send_reply(bot, "thanks", 5, bot_quote("Python", 10_001))
     assert bot.agent.runs[-1] == ("5", None)
+
+
+@pytest.mark.parametrize("text, answered", [
+    ("silent lol look at this", False), ("Silent: he's wrong", False), ("SILENT", False),
+    ("silently judging you", True), ("why so silent?", True),
+])
+async def test_a_reply_that_starts_with_silent_is_ordinary_chat(text, answered):
+    bot = mention_bot()
+    bot.store.add_conversation_message(GROUP, 5)
+    await send_reply(bot, text, 6, bot_quote("Python 3.15 is out.", 5))
+    assert bool(bot.agent.questions) == answered
+    assert bool(bot.signal.sent) == answered
+    assert len(bot.store.last_before(GROUP, 99, 10)) == (0 if answered else 1)

@@ -66,7 +66,8 @@ connected. It answers up to 15 messages side by side, each within 8 hours, and a
 
 **It only sees messages that mention it or reply to it**, and the message they reply to. To go on talking,
 just reply to what it wrote, no mention needed. That works for its answers, summaries, reminders and job results, but not for cats,
-stickers and embedded posts, since people talk about those with each other. Like commands, these messages aren't
+stickers and embedded posts, since people talk about those with each other. Start a reply with `silent` to keep the bot out of it:
+then it's an ordinary message. Like commands, these messages aren't
 stored for `/tldr`. The agent never gets the rest of the chat, and has no way to ask for it.
 
 It replies at once and keeps editing that message to say what it's doing, like "🔎 Searching for…" or
