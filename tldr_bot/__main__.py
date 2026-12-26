@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+from pathlib import Path
 
 from .ask import AgentClient
 from .bot import TldrBot
@@ -13,7 +14,7 @@ from .health import heartbeat
 from .kachna import KachnaClient
 from .llm import LLMClient
 from .signal_api import SignalClient
-from .sticker_pack import StickerPackUploader
+from .sticker_pack import StickerPackUploader, account_uuid
 from .stickers import Stickers
 from .store import MessageStore
 
@@ -33,11 +34,14 @@ async def main() -> None:
     muni_courses = MuniCourseClient()
     kachna = KachnaClient()
     agent = AgentClient(cfg.agent_url) if cfg.agent_url else None
+    own_uuid = account_uuid(Path(cfg.signal_cli_dir), cfg.signal_number) if cfg.signal_cli_dir else None
+    if own_uuid is None and agent is not None:
+        logging.getLogger(__name__).warning("The bot's account UUID is unknown, so it may not notice mentions")
     health = asyncio.create_task(heartbeat(signal))
     try:
         await TldrBot(
             cfg, store, signal, llm, cats, cat_gen, stickers, github, packs, embeds=embeds, courses=courses,
-            muni_courses=muni_courses, agent=agent, kachna=kachna,
+            muni_courses=muni_courses, agent=agent, kachna=kachna, own_uuid=own_uuid,
         ).run()
     finally:
         health.cancel()

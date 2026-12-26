@@ -4,7 +4,7 @@ import json
 import httpx
 import pytest
 
-from tests.test_bot import GROUP, envelope, group_data, make_bot, quote, send_command, send_reply
+from tests.test_bot import GROUP, envelope, finish_tasks, group_data, make_bot, quote, send_command, send_reply
 from tldr_bot import ask as ask_module
 from tldr_bot.ask import (
     AgentClient,
@@ -17,27 +17,44 @@ from tldr_bot.ask import (
     split_model,
 )
 from tldr_bot.llm import STATUS_URL, LLMClient, LLMError, ModelInfo, ReplyContext, redact
+from tldr_bot.sticker_pack import account_uuid
 from tldr_bot.store import ChatMessage
 
 PY = Source("Python", "https://www.python.org/downloads/")
 
 
 class FakeAgent:
-    def __init__(self, error=None, search=True):
+    def __init__(self, error=None, search=True, action=None, notices=(), images=()):
         self.questions = []
         self.contexts = []
+        self.senders = []
+        self.pictures = []
         self.error = error
         self.search = search
+        self.action = action  # what it asks the group to confirm before it answers
+        self.extras = {"notices": notices, "images": images}
+        self.decisions = []
+        self.decided = asyncio.Event()
         self.gate: asyncio.Event | None = None  # set to make asks hang until it's set
 
-    async def ask(self, question, model, context=None):
+    async def ask(self, question, model, context=None, *, sender=None, picture=None, on_approval=None):
         self.questions.append((question, model))
         self.contexts.append(context)
+        self.senders.append(sender)
+        self.pictures.append(picture)
         if self.gate is not None:
             await self.gate.wait()
         if self.error:
             raise self.error
-        return AskAnswer("Python 3.15 is out.", (PY,), self.search, model)
+        if self.action is not None:
+            await on_approval("approval-1", self.action)
+            await self.decided.wait()
+        return AskAnswer("Python 3.15 is out.", (PY,), self.search, model, **self.extras)
+
+    async def decide(self, approval_id, approved):
+        self.decisions.append((approval_id, approved))
+        self.decided.set()
+        return True
 
 
 def ask_bot(**kwargs):
@@ -107,34 +124,44 @@ def client(handler):
     return AgentClient("http://agent:8787", transport=httpx.MockTransport(handler))
 
 
-async def test_agent_client_sends_only_the_question_model_and_context():
+def ndjson(*events):
+    return httpx.Response(200, text="".join(json.dumps(e) + "\n" for e in events))
+
+
+async def test_agent_client_sends_only_what_it_was_given():
     requests = []
 
     def handler(request):
         requests.append(request)
-        return httpx.Response(200, json={
+        return ndjson({
+            "type": "answer",
             "answer": " Ahoj. ",
             "sources": [{"title": "P", "url": "https://p.example/"}, {"url": "javascript:alert(1)"}, "junk", {"title": "no url"}],
             "search": False,
             "model": "glm",
+            "notices": ["Remembered"],
+            "images": ["SlBFRw=="],
         })
 
     answer = await client(handler).ask("Kolik je hodin?", "glm")
-    assert answer == AskAnswer("Ahoj.", (Source("P", "https://p.example/"),), False, "glm")
+    assert answer == AskAnswer("Ahoj.", (Source("P", "https://p.example/"),), False, "glm", ("Remembered",), (b"JPEG",))
     assert requests[0].url == "http://agent:8787/ask"
     assert json.loads(requests[0].content) == {"question": "Kolik je hodin?", "model": "glm"}
-    await client(handler).ask("Kdo to je?", "glm", context=ReplyContext("@Pepa", "\ufffc"))
+    await client(handler).ask("Kdo to je?", "glm", context=ReplyContext("@Pepa", "\ufffc"), sender="Bob", picture="A cat.")
     assert json.loads(requests[1].content) == {
-        "question": "Kdo to je?", "model": "glm", "quote": {"text": "@Pepa", "raw": "\ufffc"},
+        "question": "Kdo to je?", "model": "glm", "sender": "Bob", "picture": "A cat.",
+        "quote": {"text": "@Pepa", "raw": "\ufffc"},
     }
 
 
 @pytest.mark.parametrize("response, code", [
-    (httpx.Response(422, json={"error": "tools_unsupported"}), "tools_unsupported"),
-    (httpx.Response(504, json={"error": "timeout"}), "timeout"),
+    (ndjson({"type": "error", "error": "tools_unsupported"}), "tools_unsupported"),
+    (ndjson({"type": "error", "error": "timeout"}), "timeout"),
+    (ndjson({"type": "error", "error": "model_error"}), "failed"),
     (httpx.Response(429, json={"error": "busy"}), "busy"),
-    (httpx.Response(502, json={"error": "model_error"}), "failed"),
-    (httpx.Response(200, json={"answer": ""}), "failed"),
+    (httpx.Response(400, json={"error": "invalid_request"}), "failed"),
+    (ndjson({"type": "answer", "answer": ""}), "failed"),
+    (ndjson(), "failed"),  # it stopped without an answer
     (httpx.Response(200, text="not json"), "failed"),
 ])
 async def test_agent_client_errors(response, code):
@@ -144,11 +171,29 @@ async def test_agent_client_errors(response, code):
 
 
 async def test_agent_client_keeps_the_agents_report():
-    response = httpx.Response(502, json={"error": "model_error", "report": " Details: model_error \n" + "x" * 3000})
+    response = ndjson({"type": "error", "error": "model_error", "report": " Details: model_error \n" + "x" * 3000})
     with pytest.raises(AgentError) as e:
         await client(lambda request: response).ask("q", "m")
     assert e.value.report.startswith("Details: model_error \nxxx")
     assert len(e.value.report) == ask_module.MAX_REPORT_CHARS + 1
+
+
+async def test_agent_client_passes_on_approvals_and_decisions():
+    def handler(request):
+        if request.url.path == "/ask":
+            return ndjson({"type": "approval", "id": "a1", "action": "Buy cheese"}, {"type": "answer", "answer": "Done"})
+        assert request.url.path == "/approvals/a1"
+        return httpx.Response(200 if json.loads(request.content) == {"approved": True} else 404)
+
+    asked = []
+
+    async def on_approval(approval_id, action):
+        asked.append((approval_id, action))
+
+    assert (await client(handler).ask("q", "m", on_approval=on_approval)).answer == "Done"
+    assert asked == [("a1", "Buy cheese")]
+    assert await client(handler).decide("a1", True) is True
+    assert await client(handler).decide("a1", False) is False
 
 
 @pytest.mark.parametrize("exception, code", [
@@ -217,7 +262,7 @@ async def test_ask_uses_the_default_model_without_the_model_list():
     (None, "/ask q", "isn't set up"),
     (FakeAgent(), "/ask", "Usage: /ask"),
     (FakeAgent(), "/ask " + "x" * 1001, "too long"),
-    (FakeAgent(AgentError("unavailable", "refused")), "/ask q", "unavailable"),
+    (FakeAgent(AgentError("unavailable", "refused")), "/ask q", "can't answer right now"),
     (FakeAgent(AgentError("tools_unsupported", "400")), "/ask glm-5.3 q?", "glm-5.3 can't use tools, try another model."),
     (FakeAgent(AgentError("timeout", "slow")), "/ask q", "took too long"),
     (FakeAgent(AgentError("failed", "502")), "/ask q", "couldn't get an answer from agentic"),
@@ -376,3 +421,167 @@ def test_redact():
     assert redact("api_key=hunter2hunter2 and token: 'abc'") == "api_key=[redacted] and token: '[redacted]'"
     assert "eyJhbGciOi" not in redact("Authorization: Bearer eyJhbGciOi")
     assert len(redact("y" * 500)) <= 101
+
+
+# --- mentions -------------------------------------------------------------------
+
+def bot_mention(start=0):
+    return {"start": start, "length": 1, "uuid": "uuid-bot", "number": None, "name": "Some profile name"}
+
+
+def mention_bot(**kwargs):
+    bot = ask_bot(**kwargs)
+    bot.own_uuid = "uuid-bot"
+    return bot
+
+
+async def test_a_mention_is_answered_with_only_that_message():
+    bot = mention_bot()
+    bot.store.add(ChatMessage(GROUP, "uuid-bob", "Bob", 1, "a private message"))
+    carol = {"start": 9, "length": 1, "uuid": "uuid-carol", "name": "Carol"}
+    bot.handle(envelope(group_data("\ufffc what's \ufffc's name?", ts=2, mentions=[bot_mention(), {**carol, "start": 9}])))
+    await finish_tasks(bot)
+    assert bot.agent.questions == [("@Ušatec what's @Carol's name?", "agentic")]
+    assert bot.agent.senders == ["Alice"]
+    assert bot.agent.contexts == [None]
+    assert bot.signal.sent[-1][1].startswith("Python 3.15 is out.")
+    # Like a command, it's not chat to summarize.
+    assert [m.text for m in bot.store.last_before(GROUP, 99, 10)] == ["a private message"]
+
+
+async def test_a_mention_in_a_reply_passes_on_the_replied_message():
+    bot = mention_bot()
+    bot.handle(envelope(group_data("\ufffc is it true?", ts=2, mentions=[bot_mention()], quote=quote("The moon is cheese", 1))))
+    await finish_tasks(bot)
+    assert bot.agent.contexts == [ReplyContext("The moon is cheese", "The moon is cheese")]
+
+
+async def test_a_mention_with_a_picture_describes_it():
+    bot = mention_bot()
+    bot.signal.files["cat.jpg"] = b"JPEG"
+    picture = {"id": "cat.jpg", "contentType": "image/jpeg", "size": 4}
+    bot.handle(envelope(group_data("\ufffc what is it?", ts=2, mentions=[bot_mention()], attachments=[picture])))
+    await finish_tasks(bot)
+    assert bot.agent.pictures == ["A black cat."]
+
+
+async def test_messages_that_dont_mention_the_bot_never_reach_the_agent():
+    bot = mention_bot()
+    bot.handle(envelope(group_data("Ušatec, what's up?", ts=1)))
+    bot.handle(envelope(group_data("\ufffc hi", ts=2, mentions=[{**bot_mention(), "uuid": "uuid-carol"}])))
+    # Only the quoted message mentions the bot.
+    bot.handle(envelope(group_data("lol", ts=3, quote=quote("\ufffc hi", 1, mentions=[bot_mention()]))))
+    # The bot's own message, as a linked device sees it.
+    bot.handle(envelope(group_data("\ufffc hi", ts=4, mentions=[bot_mention()]), uuid="+420999"))
+    await finish_tasks(bot)
+    assert bot.agent.questions == []
+
+
+async def test_a_mention_by_number_works_without_the_own_uuid():
+    bot = ask_bot()
+    bot.handle(envelope(group_data("\ufffc hi", ts=1, mentions=[{**bot_mention(), "number": "+420999"}])))
+    await finish_tasks(bot)
+    assert bot.agent.questions == [("@Ušatec hi", "agentic")]
+
+
+async def test_mentions_wait_for_their_turn_up_to_a_limit():
+    bot = mention_bot()
+    bot.agent.gate = asyncio.Event()
+    for ts in range(1, ask_module.MAX_PENDING_MENTIONS + 2):
+        bot.handle(envelope(group_data(f"\ufffc {ts}", ts=ts, mentions=[bot_mention()])))
+    await asyncio.sleep(0.01)
+    assert [q for q, _ in bot.agent.questions] == ["@Ušatec 1"]
+    assert "too many messages" in bot.signal.sent[-1][1]
+    bot.agent.gate.set()
+    await finish_tasks(bot)
+    assert [q for q, _ in bot.agent.questions] == [f"@Ušatec {i}" for i in range(1, ask_module.MAX_PENDING_MENTIONS + 1)]
+
+
+@pytest.mark.parametrize("emoji, approved", [("👍🏽", True), ("👎", False)])
+async def test_a_reaction_from_anyone_decides_what_the_agent_may_do(emoji, approved):
+    bot = mention_bot(action="Buy cheese")
+    bot.handle(envelope(group_data("\ufffc buy cheese", ts=1, mentions=[bot_mention()])))
+    await asyncio.sleep(0.01)
+    assert bot.signal.sent[-1][1].endswith("Buy cheese")
+    asked_at = 10_000 + len(bot.signal.sent)
+
+    def react(emoji, target, **extra):
+        reaction = {"emoji": emoji, "targetAuthorUuid": "uuid-bot", "targetSentTimestamp": target, **extra}
+        bot.handle(envelope({**group_data(None), "reaction": reaction}, name="Eve", uuid="uuid-eve"))
+
+    react("👍", 1)  # another message
+    react("❤️", asked_at)
+    react("👍", asked_at, isRemove=True)
+    react(emoji, asked_at)
+    react("👍", asked_at)  # too late, the first one counts
+    await finish_tasks(bot)
+    assert bot.agent.decisions == [("approval-1", approved)]
+
+
+async def test_a_reaction_that_beats_the_send_response_still_counts():
+    bot = mention_bot(action="Buy cheese")
+    send = bot.signal.send_group
+
+    async def slow_send(group_id, text, **kwargs):
+        timestamp = await send(group_id, text, **kwargs)
+        reaction = {"emoji": "👍", "targetSentTimestamp": timestamp}
+        bot.handle(envelope({**group_data(None), "reaction": reaction}, uuid="uuid-eve"))
+        await asyncio.sleep(0)
+        return timestamp
+
+    bot.signal.send_group = slow_send
+    bot.handle(envelope(group_data("\ufffc buy cheese", ts=1, mentions=[bot_mention()])))
+    await finish_tasks(bot)
+    assert bot.agent.decisions == [("approval-1", True)]
+    assert bot._early_reactions == {}
+
+
+async def test_a_picture_in_a_mention_is_known_to_replies():
+    bot = mention_bot()
+    bot.signal.files["cat.jpg"] = b"JPEG"
+    picture = {"id": "cat.jpg", "contentType": "image/jpeg", "size": 4}
+    bot.handle(envelope(group_data("\ufffc what is it?", ts=2, mentions=[bot_mention()], attachments=[picture])))
+    await finish_tasks(bot)
+    reply = quote("\ufffc what is it?", 2, uuid="uuid-alice", mentions=[bot_mention()])
+    bot.handle(envelope(group_data("\ufffc what breed?", ts=3, mentions=[bot_mention()], quote=reply)))
+    await finish_tasks(bot)
+    assert bot.agent.contexts[-1].picture == "A black cat."
+
+
+async def test_a_failure_still_posts_what_was_done():
+    bot = mention_bot(error=AgentError("failed", "x", "Details", ("🧠 Remembered: Bob is vegan",)))
+    bot.handle(envelope(group_data("\ufffc I'm vegan", ts=1, mentions=[bot_mention()])))
+    await finish_tasks(bot)
+    assert bot.signal.sent[-1][1] == "🧠 Remembered: Bob is vegan"
+
+
+async def test_an_action_nobody_can_react_to_is_declined():
+    bot = mention_bot(action="Buy cheese")
+
+    async def unconfirmed(*args, **kwargs):
+        return None
+
+    bot.signal.send_group = unconfirmed
+    bot.handle(envelope(group_data("\ufffc buy cheese", ts=1, mentions=[bot_mention()])))
+    await finish_tasks(bot)
+    assert bot.agent.decisions == [("approval-1", False)]
+
+
+async def test_screenshots_and_notices_come_with_the_answer():
+    bot = mention_bot(images=(b"JPEG",), notices=("🔑 sign in at https://a.example/?a_b_c=*1*",))
+    bot.handle(envelope(group_data("\ufffc connect it", ts=1, mentions=[bot_mention()])))
+    await finish_tasks(bot)
+    answer, notice = bot.signal.sent[-2:]
+    assert answer[2]["attachments"] == [("image/jpeg", b"JPEG")]
+    # Markdown would eat the link's underscores and asterisks.
+    assert notice[1].endswith("https://a.example/?a_b_c=*1*")
+    assert notice[2]["markdown"] is False
+
+
+def test_account_uuid(tmp_path):
+    assert account_uuid(tmp_path, "+420999") is None
+    (tmp_path / "data").mkdir()
+    accounts = {"accounts": [{"number": "+420111", "uuid": "other"}, {"number": "+420999", "uuid": "uuid-bot"}]}
+    (tmp_path / "data" / "accounts.json").write_text(json.dumps(accounts))
+    assert account_uuid(tmp_path, "+420999") == "uuid-bot"
+    assert account_uuid(tmp_path, "+420000") is None

@@ -2,7 +2,9 @@ import { APICallError, RetryError } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { describe, expect, it } from "vitest";
 import { AskError, createAsk } from "../src/agent.js";
+import { createMcpServers } from "../src/mcp/servers.js";
 import { formatFailure } from "../src/report.js";
+import { Store } from "../src/store.js";
 import { Trace } from "../src/trace.js";
 
 const usage = {
@@ -32,7 +34,8 @@ describe("failure reports", () => {
         };
       },
     });
-    const ask = createAsk({ baseURL: "http://llm.test/v1", apiKey: "k", defaultModel: "agentic", exaApiKey: undefined, startSandbox: undefined }, () => model);
+    const store = new Store(":memory:");
+    const ask = createAsk({ baseURL: "http://llm.test/v1", apiKey: "k", defaultModel: "agentic", exaApiKey: undefined, startSandbox: undefined, browserURL: undefined, store, mcp: createMcpServers(store) }, () => model);
     const error: unknown = await ask({ question: "my private question https://secret.example/q" }).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(AskError);
     const report = formatFailure(error as AskError, "agentic", 64_233);

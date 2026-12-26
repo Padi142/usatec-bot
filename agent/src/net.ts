@@ -1,5 +1,6 @@
 /**
- * SSRF-safe GET for URLs that come from a model or a web page, ported from tldr_bot/embeds.py.
+ * SSRF-safe requests for URLs that come from a model, a person or a web page, ported from
+ * tldr_bot/embeds.py. publicFetch does the same for libraries that want a fetch function.
  *
  * - Only http and https on their default ports.
  * - Every address a host resolves to has to be globally routable. The check runs inside the
@@ -14,7 +15,7 @@ import dns from "node:dns";
 import type { LookupAddress, LookupOptions } from "node:dns";
 import net from "node:net";
 import ipaddr from "ipaddr.js";
-import { Agent, request } from "undici";
+import { Agent, buildConnector, fetch as undiciFetch, request, type RequestInit as UndiciRequestInit } from "undici";
 
 export const MAX_REDIRECTS = 5;
 export const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -120,17 +121,28 @@ export function checkUrl(raw: string | URL, policy: Policy = PUBLIC_ONLY): URL {
 export type Page = {
   /** Where the response came from, after redirects. */
   url: string;
+  status: number;
   contentType: string;
   body: Buffer;
 };
 
-export type SafeGetOptions = {
+export const METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"] as const;
+export type Method = (typeof METHODS)[number];
+
+export type SafeRequestOptions = {
+  method?: Method;
+  headers?: Record<string, string>;
+  body?: string;
   signal?: AbortSignal;
   maxBytes?: number;
-  accept?: string;
   timeoutMs?: number;
   policy?: Policy;
 };
+
+/** Headers that decide where a request goes or how its body is framed, which only this module sets. */
+const FIXED_HEADERS = new Set(["host", "connection", "content-length", "transfer-encoding", "accept-encoding", "upgrade", "expect"]);
+/** Headers a redirect to another site must not get. */
+const CREDENTIAL_HEADERS = /^(authorization|cookie|proxy-authorization)$|key|token|secret/;
 
 /** One shared dispatcher for PUBLIC_ONLY, so connections can be reused. Other policies get their own. */
 let defaultAgent: Agent | undefined;
@@ -149,8 +161,15 @@ function agentFor(policy: Policy, timeoutMs: number): Agent {
 
 const USER_AGENT = "Mozilla/5.0 (compatible; usatec-ask/1.0)";
 
-/** GET a URL that came from untrusted input. Throws UnsafeUrlError or FetchError. */
-export async function safeGet(raw: string, options: SafeGetOptions = {}): Promise<Page> {
+/** GET a page that came from untrusted input. Throws UnsafeUrlError, or FetchError for an HTTP error too. */
+export async function safeGet(raw: string, options: Omit<SafeRequestOptions, "method" | "body"> = {}): Promise<Page> {
+  const page = await safeRequest(raw, options);
+  if (page.status >= 400) throw new FetchError(`HTTP ${page.status}`);
+  return page;
+}
+
+/** Request a URL that came from untrusted input, whatever status it answers with. Throws UnsafeUrlError or FetchError. */
+export async function safeRequest(raw: string, options: SafeRequestOptions = {}): Promise<Page> {
   const maxBytes = options.maxBytes ?? MAX_BODY_BYTES;
   const policy = options.policy ?? PUBLIC_ONLY;
   const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
@@ -159,30 +178,47 @@ export async function safeGet(raw: string, options: SafeGetOptions = {}): Promis
     AbortSignal.timeout(timeoutMs),
     ...(options.signal ? [options.signal] : []),
   ]);
+  let method = options.method ?? "GET";
+  let body = options.body;
+  let headers = Object.fromEntries(
+    Object.entries(options.headers ?? {})
+      .map(([name, value]) => [name.toLowerCase(), value] as const)
+      .filter(([name]) => !FIXED_HEADERS.has(name)),
+  );
   try {
     let url = checkUrl(raw, policy);
     for (let hop = 0; ; hop++) {
       const response = await request(url, {
-        method: "GET",
+        method,
         dispatcher,
         signal,
         headers: {
           "user-agent": USER_AGENT,
-          accept: options.accept ?? "text/html,text/plain,application/json;q=0.9,*/*;q=0.5",
+          accept: "text/html,text/plain,application/json;q=0.9,*/*;q=0.5",
+          ...headers,
           "accept-encoding": "identity",
         },
+        ...(body !== undefined ? { body } : {}),
       });
-      if (response.statusCode >= 300 && response.statusCode < 400) {
+      const { statusCode: status } = response;
+      const location = response.headers["location"];
+      if (status >= 300 && status < 400 && status !== 304) {
         await response.body.dump();
-        const location = response.headers["location"];
-        if (typeof location !== "string") throw new FetchError(`HTTP ${response.statusCode} without a location`);
+        if (typeof location !== "string") throw new FetchError(`HTTP ${status} without a location`);
         if (hop >= MAX_REDIRECTS) throw new FetchError("Too many redirects");
-        url = checkUrl(new URL(location, url), policy);
+        const next = checkUrl(new URL(location, url), policy);
+        // As browsers do: only 307 and 308 send the body again.
+        if (status !== 307 && status !== 308 && method !== "HEAD") {
+          method = "GET";
+          body = undefined;
+          headers = Object.fromEntries(Object.entries(headers).filter(([name]) => !name.startsWith("content-")));
+        }
+        if (next.origin !== url.origin) {
+          if (body !== undefined) throw new FetchError("The server redirected the request body to another site");
+          headers = Object.fromEntries(Object.entries(headers).filter(([name]) => !CREDENTIAL_HEADERS.test(name)));
+        }
+        url = next;
         continue;
-      }
-      if (response.statusCode >= 400) {
-        await response.body.dump();
-        throw new FetchError(`HTTP ${response.statusCode}`);
       }
       const encoding = response.headers["content-encoding"];
       if (encoding !== undefined && encoding !== "identity") {
@@ -190,7 +226,7 @@ export async function safeGet(raw: string, options: SafeGetOptions = {}): Promis
         throw new FetchError(`The server sent a compressed response (${String(encoding)})`);
       }
       const declared = Number(response.headers["content-length"]);
-      if (Number.isFinite(declared) && declared > maxBytes) {
+      if (method !== "HEAD" && Number.isFinite(declared) && declared > maxBytes) {
         await response.body.dump();
         throw new FetchError(`The page is too big (${declared} bytes)`);
       }
@@ -206,7 +242,7 @@ export async function safeGet(raw: string, options: SafeGetOptions = {}): Promis
         chunks.push(buffer);
       }
       const contentType = String(response.headers["content-type"] ?? "").split(";", 1)[0]?.trim().toLowerCase() ?? "";
-      return { url: url.toString(), contentType, body: Buffer.concat(chunks) };
+      return { url: url.toString(), status, contentType, body: Buffer.concat(chunks) };
     }
   } catch (err) {
     if (err instanceof UnsafeUrlError || err instanceof FetchError) throw err;
@@ -218,4 +254,36 @@ export async function safeGet(raw: string, options: SafeGetOptions = {}): Promis
   } finally {
     if (policy !== PUBLIC_ONLY) await dispatcher.close().catch(() => undefined);
   }
+}
+
+/**
+ * A fetch that only connects to addresses the policy allows, for the MCP client. Every connection is
+ * checked, redirects included: names in the lookup, and IP literals and ports in the connector, since
+ * those never reach the lookup.
+ */
+export function publicFetch(policy: Policy = PUBLIC_ONLY): typeof fetch {
+  const connect = buildConnector({ lookup: publicLookup(policy), timeout: REQUEST_TIMEOUT_MS });
+  const dispatcher = new Agent({
+    connect(options, callback) {
+      try {
+        const host = options.hostname.includes(":") ? `[${options.hostname.replace(/^\[|\]$/g, "")}]` : options.hostname;
+        checkUrl(`${options.protocol}//${host}${options.port ? `:${options.port}` : ""}`, policy);
+      } catch (err) {
+        callback(err instanceof Error ? err : new Error(String(err)), null);
+        return;
+      }
+      connect(options, callback);
+    },
+  });
+  // undici's own fetch, since Node's may come from another undici version than the dispatcher.
+  return async (input, init) => {
+    const url = input instanceof Request ? input.url : input;
+    const response = await undiciFetch(url, { ...(init as UndiciRequestInit | undefined), dispatcher });
+    // Node's Response, because the MCP client only reads errors from an instance of that class.
+    return new Response(response.body as ReadableStream<Uint8Array> | null, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: [...response.headers],
+    });
+  };
 }

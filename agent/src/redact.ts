@@ -1,3 +1,11 @@
+/** Keys as services write them, and long random-looking words with both letters and digits. */
+const KEYS = /\b(?:(?:sk|pk|rk)-|gh[a-z]_|github_pat_|glpat-|xox[a-z]-|lin_api_|ntn_|secret_)[\w-]{8,}|\b(?=\w*\d)(?=\w*[a-z])\w{24,}\b/gi;
+/** What follows a word like "token", if it has a digit in it: "token abc123def" or "api key: abc123def". */
+const NAMED_KEYS = /\b((?:token|api[ _-]?key|key|secret|password|heslo|bearer)\b["']?\s*(?:is|je)?\s*[:=]?\s*["']?)(?=\S*\d)[^\s"',]{8,}/gi;
+
+/** A text for the saved conversation, without anything that looks like a key someone sent. The rest stays as it is. */
+export const hideKeys = (text: string) => text.replace(NAMED_KEYS, "$1[key]").replace(KEYS, "[key]");
+
 export const MAX_LOGGED_CHARS = 100;
 
 /**

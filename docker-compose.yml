@@ -60,16 +60,24 @@ services:
       - agent
     restart: unless-stopped
 
-  # The /ask web-research agent. It gets only what it needs: the LLM endpoint and the Exa and
-  # E2B keys, no Signal volume and no other secrets. The bot sends it nothing but the question.
+  # The /ask agent. It gets only what it needs: the LLM endpoint and the Exa and E2B keys, no Signal
+  # volume and no other secrets. The bot sends it the message addressed to it and the sender's name.
+  # Its volume holds what it remembers and the credentials of the MCP servers people connected.
   agent:
-    build: ./agent
+    build:
+      context: ./agent
+      target: agent
     environment:
       - LLM_API_KEY=${LLM_API_KEY:?}
       - LLM_BASE_URL=${LLM_BASE_URL:-https://llm.ai.e-infra.cz/v1}
       - ASK_MODEL=${ASK_MODEL:-agentic}
       - EXA_API_KEY=${EXA_API_KEY:-}
       - E2B_API_KEY=${E2B_API_KEY:-}
+      - DB_PATH=/data/agent.db
+      # Set it to nothing to turn the browser off.
+      - BROWSER_URL=${BROWSER_URL-http://browser:8788}
+    volumes:
+      - agent-data:/data
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://localhost:8787/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
       interval: 30s
@@ -77,6 +85,31 @@ services:
       start_period: 30s
       retries: 3
     # No published ports: only the bot calls it, over the compose network.
+    # No depends_on for the browser: if it can't start on some host, the rest has to work without it.
+    restart: unless-stopped
+
+  # Chromium for the agent, in a container of its own because it opens strangers' web pages. It gets
+  # no secrets and no volumes.
+  browser:
+    build:
+      context: ./agent
+      target: browser
+    security_opt:
+      # Chromium's sandbox needs user namespaces, which Docker's default filter blocks. Without the
+      # sandbox, a browser bug would give a page this whole container, so it's the better trade.
+      - seccomp=unconfined
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # Two browsers at 200 to 400 MB each, with room for heavy pages.
+    mem_limit: 1536m
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:8788/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+    # No published ports: only the agent calls it, over the compose network.
     restart: unless-stopped
 
   discord-bot:
@@ -98,3 +131,4 @@ services:
 volumes:
   signal-cli-data:
   bot-data:
+  agent-data:

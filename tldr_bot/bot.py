@@ -64,9 +64,11 @@ from .signal_api import (
     GroupDelete,
     GroupEdit,
     GroupMessage,
+    GroupReaction,
     SignalClient,
     Sticker,
     parse_event,
+    public_name,
     render_mentions,
 )
 from .sticker_pack import (
@@ -100,6 +102,11 @@ PROMPT_RE = re.compile(r"^\s*/prompt(?:\s+(.*?))?\s*$", re.IGNORECASE | re.DOTAL
 # CET/CEST. The tzdata package is a dependency because slim Docker images
 # often ship without the system zoneinfo database.
 LOCAL_TZ = ZoneInfo("Europe/Prague")
+
+BOT_NAME = "Ušatec"
+# Reactions that confirm or refuse what the agent wants to do, in any skin tone.
+APPROVE_EMOJI = "👍"
+DECLINE_EMOJI = "👎"
 
 SLEEP_REPLY_TEXT = "PADEJ SPAT"
 SLEEP_REPLY_START_HOUR = 2
@@ -147,6 +154,8 @@ MAX_REPLY_TEXT_CHARS = 2000
 # Images the bot sent itself, kept so /sticker works on replies to them. They don't
 # come back as events, so there's no attachment id to fetch them by later.
 MAX_OWN_IMAGES = 50
+# Picture descriptions of messages to the bot, kept for replies to them.
+MAX_MENTION_PICTURES = 100
 # Messages the bot sent, so a link in one of them never gets embedded.
 MAX_OWN_MESSAGES = 200
 # Posts embedded at the same time, across all groups.
@@ -419,7 +428,7 @@ def _ask_error_reply(error: AgentError | TimeoutError, model: str) -> str:
     code = error.code if isinstance(error, AgentError) else "timeout"
     match code:
         case "unavailable":
-            return "/ask is unavailable right now, try again later."
+            return "I can't answer right now, try again later."
         case "tools_unsupported":
             return f"{model} can't use tools, try another model."
         case "timeout":
@@ -448,6 +457,7 @@ class TldrBot:
         muni_courses: MuniCourseClient | None = None,
         agent: AgentClient | None = None,  # None means /ask is disabled
         kachna: KachnaClient | None = None,
+        own_uuid: str | None = None,  # the bot's account, as mentions name it
     ):
         self.cfg = cfg
         self.store = store
@@ -471,7 +481,20 @@ class TldrBot:
         self.muni_courses = muni_courses or MuniCourseClient()
         self.kachna = kachna or KachnaClient()
         self.agent = agent
+        self.own_uuid = own_uuid
         self._asks_running = 0
+        # Mentions are answered one at a time, so the conversation stays in order.
+        self._mention_turn = asyncio.Lock()
+        self._pending_mentions = 0
+        # (group id, timestamp) of messages asking to confirm something, to the agent's approval id.
+        self._approvals: dict[tuple[str, int], str] = {}
+        # Confirmation requests being sent, and 👍/👎 reactions that came in meanwhile. Someone can react
+        # before Signal has told the bot the timestamp of its own message.
+        self._sending_approvals = 0
+        self._early_reactions: dict[tuple[str, int], bool] = {}
+        # What the pictures of messages to the bot show, oldest first, for replies to them. Not in the
+        # store, because those messages aren't. (group id, sender id, timestamp) to description.
+        self._mention_pictures: dict[tuple[str, str, int], str] = {}
         self._tasks: set[asyncio.Task] = set()
         # Pack edits read the pack and upload a new one, so they take turns.
         self._sticker_lock = asyncio.Lock()
@@ -618,6 +641,8 @@ class TldrBot:
         match event:
             case GroupDelete():
                 self.store.delete(event.group_id, event.sender_id, event.target_timestamp)
+            case GroupReaction():
+                self._handle_reaction(event)
             case GroupEdit():
                 # Only the text changes: a picture description stays with the message.
                 text = render_mentions(event.text, event.mentions, self.store.display_name)
@@ -653,6 +678,14 @@ class TldrBot:
             case GroupMessage() if (react_command := parse_react_command(command_text)) is not None:
                 log.info("/react from %s in group %s", event.sender_name, event.group_id)
                 self._spawn(self.run_react_command(event, react_command))
+            case GroupMessage() if (
+                self.agent is not None and self._mentions_bot(event) and parse_command(command_body) is None
+            ):
+                log.info("Mentioned by %s in group %s", event.sender_name, event.group_id)
+                # Like a command, it isn't stored for /tldr. Its picture can still become a sticker.
+                if event.image:
+                    self.store.add_image(event.group_id, event.sender_id, event.timestamp, event.image.id)
+                self._spawn(self.run_mention(event))
             case GroupMessage():
                 # Any picture can become a sticker later, even one sent with /tldr or delivered twice.
                 if event.image:
@@ -702,8 +735,11 @@ class TldrBot:
         attachments: list[tuple[str, bytes]] | None = None,
         sticker: Sticker | None = None,
         markdown: bool = False,
-    ) -> None:
-        """Reply to a group message, quoting it. markdown=True (for LLM output) shows its Markdown as Signal styles."""
+    ) -> int | None:
+        """Reply to a group message, quoting it. markdown=True (for LLM output) shows its Markdown as Signal styles.
+
+        Returns the reply's timestamp, or None if Signal didn't confirm it.
+        """
         timestamp = await self.signal.send_group(
             to.group_id,
             text,
@@ -715,7 +751,7 @@ class TldrBot:
             markdown=markdown,
         )
         if timestamp is None:
-            return
+            return None
         self._own_messages[(to.group_id, timestamp)] = None
         while len(self._own_messages) > MAX_OWN_MESSAGES:
             del self._own_messages[next(iter(self._own_messages))]
@@ -726,6 +762,7 @@ class TldrBot:
                 del self._own_images[next(iter(self._own_images))]
         if sticker is not None:
             self.store.add_sticker_message(to.group_id, timestamp, sticker.pack_id, sticker.sticker_id)
+        return timestamp
 
     async def run_macka(self, msg: GroupMessage) -> None:
         try:
@@ -1359,6 +1396,91 @@ class TldrBot:
         model = slug or self.current_model
         await self._one_per_model(msg, model, lambda: self._answer_prompt(msg, prompt, model))
 
+    def _is_bot(self, uuid: str, number: str | None) -> bool:
+        return number == self.cfg.signal_number or (self.own_uuid is not None and uuid == self.own_uuid)
+
+    def _mentions_bot(self, msg: GroupMessage) -> bool:
+        """Whether someone else's message mentions the bot. Only mentions in the message itself count, not in its quote."""
+        return any(self._is_bot(m.uuid, m.number) for m in msg.mentions) and not self._is_own_message(msg)
+
+    async def run_mention(self, msg: GroupMessage) -> None:
+        try:
+            await self._run_mention(msg)
+        except Exception:
+            log.exception("Answering a mention failed")
+
+    async def _run_mention(self, msg: GroupMessage) -> None:
+        """Answer a message that mentions the bot. The agent gets this message and the one it replies to, nothing else."""
+        # The bot's own name, whatever its profile says, so the model knows who's meant.
+        mentions = [
+            replace(m, uuid="", fallback=BOT_NAME) if self._is_bot(m.uuid, m.number) else m for m in msg.mentions
+        ]
+        question = render_mentions(msg.body or "", mentions, self.store.display_name).strip()
+        if len(question) > ask.MAX_MENTION_CHARS:
+            await self.reply(msg, f"That message is too long for me, the limit is {ask.MAX_MENTION_CHARS} characters.")
+            return
+        if self._pending_mentions >= ask.MAX_PENDING_MENTIONS:
+            await self.reply(msg, "I have too many messages waiting already, try again in a bit.")
+            return
+        self._pending_mentions += 1
+        try:
+            async with self._mention_turn, asyncio.timeout(ask.ASK_TIMEOUT):
+                picture = await self._picture_description(msg)
+                if picture is not None:
+                    self._mention_pictures[(msg.group_id, msg.sender_id, msg.timestamp)] = picture
+                    while len(self._mention_pictures) > MAX_MENTION_PICTURES:
+                        del self._mention_pictures[next(iter(self._mention_pictures))]
+                await self._answer_ask(msg, question, self.cfg.ask_model, picture)
+        except TimeoutError:
+            log.error("Answering a mention took over %ss", ask.ASK_TIMEOUT)
+            await self.reply(msg, _ask_error_reply(TimeoutError(), self.cfg.ask_model))
+        finally:
+            self._pending_mentions -= 1
+
+    async def _request_approval(self, msg: GroupMessage, approval_id: str, action: str) -> None:
+        """Ask the group to confirm what the agent wants to do. Anyone's reaction decides."""
+        assert self.agent is not None
+        timestamp = None
+        self._sending_approvals += 1
+        try:
+            timestamp = await self.reply(
+                msg, f"Should I do this? React with {APPROVE_EMOJI} or {DECLINE_EMOJI} within 3 minutes.\n\n{action}",
+            )
+        except httpx.HTTPError as e:
+            log.error("Asking for a confirmation failed: %s", e)
+        finally:
+            self._sending_approvals -= 1
+            early = self._early_reactions.get((msg.group_id, timestamp)) if timestamp is not None else None
+            if not self._sending_approvals:
+                self._early_reactions.clear()
+        if timestamp is None or early is not None:
+            # Without a timestamp, nobody can react to it.
+            await self._decide(approval_id, early is True)
+            return
+        self._approvals[(msg.group_id, timestamp)] = approval_id
+
+    def _handle_reaction(self, reaction: GroupReaction) -> None:
+        """Pass a 👍 or 👎 on a confirmation request on to the agent. The first one counts."""
+        approved = reaction.emoji.startswith(APPROVE_EMOJI)
+        if not approved and not reaction.emoji.startswith(DECLINE_EMOJI):
+            return
+        target = (reaction.group_id, reaction.target_timestamp)
+        approval_id = self._approvals.pop(target, None)
+        if approval_id is None:
+            if self._sending_approvals:
+                self._early_reactions.setdefault(target, approved)
+        else:
+            log.info("%s %s the agent's action", reaction.sender_id, "confirmed" if approved else "declined")
+            self._spawn(self._decide(approval_id, approved))
+
+    async def _decide(self, approval_id: str, approved: bool) -> None:
+        assert self.agent is not None
+        try:
+            if not await self.agent.decide(approval_id, approved):
+                log.info("The agent no longer waited for approval %s", approval_id)
+        except AgentError as e:
+            log.error("Passing on a decision failed: %s", e)
+
     async def run_ask(self, msg: GroupMessage, command: AskCommand) -> None:
         try:
             await self._run_ask(msg, command)
@@ -1444,24 +1566,45 @@ class TldrBot:
         if quote is None:
             return None
         text = render_mentions(quote.text, quote.mentions, self.store.display_name)
-        return reply_context(quote.text, text, self.store.picture(msg.group_id, quote.author_ids, quote.timestamp))
+        picture = self.store.picture(msg.group_id, quote.author_ids, quote.timestamp) or next(
+            (p for a in quote.author_ids if (p := self._mention_pictures.get((msg.group_id, a, quote.timestamp)))), None,
+        )
+        return reply_context(quote.text, text, picture)
 
-    async def _answer_ask(self, msg: GroupMessage, question: str, model: str) -> None:
+    async def _answer_ask(self, msg: GroupMessage, question: str, model: str, picture: str | None = None) -> None:
         assert self.agent is not None
+        asked: list[str] = []
+
+        async def on_approval(approval_id: str, action: str) -> None:
+            asked.append(approval_id)
+            await self._request_approval(msg, approval_id, action)
+
         await self.signal.set_typing(msg.group_id, True)
         try:
-            answer = await self.agent.ask(question, model, context=self._reply_context(msg))
+            answer = await self.agent.ask(
+                question, model, context=self._reply_context(msg), sender=public_name(msg.sender_name),
+                picture=picture, on_approval=on_approval,
+            )
         except AgentError as e:
             log.error("/ask with %s failed: %s", model, e)
             if e.report:
                 log.error("/ask report:\n%s", e.report)
             reply = _ask_error_reply(e, model)
             await self.reply(msg, f"{reply}\n\n{e.report}" if e.report else reply)
+            await self._send_notices(msg, e.notices)
             return
         finally:
             await self.signal.set_typing(msg.group_id, False)
+            self._approvals = {k: v for k, v in self._approvals.items() if v not in asked}
         note = None if model == self.cfg.ask_model else model
-        await self.reply(msg, format_answer(answer, note), markdown=True)
+        images = [("image/jpeg", image) for image in answer.images]
+        await self.reply(msg, format_answer(answer, note), attachments=images or None, markdown=True)
+        await self._send_notices(msg, answer.notices)
+
+    async def _send_notices(self, msg: GroupMessage, notices: tuple[str, ...]) -> None:
+        """Post the agent's notices in a message of their own, without Markdown, which would eat characters of a sign-in link."""
+        if notices:
+            await self.reply(msg, "\n\n".join(notices))
 
     async def _answer_prompt(self, msg: GroupMessage, prompt: str, model: str) -> None:
         await self.signal.set_typing(msg.group_id, True)

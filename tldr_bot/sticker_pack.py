@@ -221,6 +221,16 @@ class StickerRateLimited(StickerUploadError):
     pass
 
 
+def account_uuid(signal_cli_dir: Path, number: str) -> str | None:
+    """The account's own UUID, which is how mentions name it. None if signal-cli's data can't be read."""
+    try:
+        accounts = json.loads((signal_cli_dir / "data" / "accounts.json").read_text())["accounts"]
+        uuid = next((a.get("uuid") for a in accounts if a.get("number") == number), None)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return uuid if isinstance(uuid, str) else None
+
+
 def account_credentials(signal_cli_dir: Path, number: str) -> tuple[str, str]:
     """The Signal service username and password of an account in signal-cli's data directory.
 

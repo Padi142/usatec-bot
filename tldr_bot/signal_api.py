@@ -29,6 +29,7 @@ class Mention:
     length: int
     uuid: str
     fallback: str
+    number: str | None = None
 
 
 @dataclass(frozen=True)
@@ -98,7 +99,16 @@ class GroupDelete:
     target_timestamp: int
 
 
-Event = GroupMessage | GroupEdit | GroupDelete | DirectMessage
+@dataclass(frozen=True)
+class GroupReaction:
+    """Someone's emoji reaction to a group message. Taking one back isn't an event."""
+    group_id: str
+    sender_id: str
+    target_timestamp: int
+    emoji: str
+
+
+Event = GroupMessage | GroupEdit | GroupDelete | GroupReaction | DirectMessage
 
 
 def to_rest_group_id(internal_id: str) -> str:
@@ -114,7 +124,7 @@ def _describe(data: dict) -> str | None:
         elif data.get("attachments"):
             text = "[attachment]"
         else:
-            return None  # reactions, receipts, group updates, ...
+            return None  # receipts, group updates, ...
     elif data.get("attachments"):
         text = f"[attachment] {text}"
 
@@ -160,6 +170,7 @@ def _mentions(data: dict) -> list[Mention]:
             uuid=m.get("uuid", ""),
             # signal-cli may put the number or UUID in "name", which render_mentions leaves out.
             fallback=m.get("name") or UNKNOWN_MENTION,
+            number=m.get("number"),
         )
         for m in data.get("mentions") or []
     ]
@@ -210,6 +221,12 @@ def parse_event(payload: dict) -> Event | None:
     if delete := data.get("remoteDelete"):
         return GroupDelete(group_id, sender_id, delete["timestamp"])
 
+    if reaction := data.get("reaction"):
+        emoji, target = reaction.get("emoji"), reaction.get("targetSentTimestamp")
+        if reaction.get("isRemove") or not isinstance(emoji, str) or not isinstance(target, int):
+            return None
+        return GroupReaction(group_id, sender_id, target, emoji)
+
     text = _describe(data)
     if text is None:
         return None
@@ -218,6 +235,11 @@ def parse_event(payload: dict) -> Event | None:
         group_id, sender_id, sender_name, sender_number, timestamp, text, _mentions(data), data.get("message"),
         _sticker(data), _attachments(data), _quote(data),
     )
+
+
+def public_name(name: str) -> str:
+    """A sender's display name, or UNKNOWN_MENTION when signal-cli only has their number or UUID."""
+    return UNKNOWN_MENTION if _IDENTIFIER_RE.fullmatch(name.strip()) else name
 
 
 def mention_name(mention: Mention, name_for: Callable[[str], str | None]) -> str:

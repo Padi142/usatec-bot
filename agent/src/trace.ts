@@ -63,11 +63,13 @@ const IP_ADDRESS = /\b\d{1,3}(?:\.\d{1,3}){3}\b|\b[0-9a-f]*:[0-9a-f:]+:[0-9a-f]*
 /**
  * A tool error's first line, without keys. A run_code traceback's later lines quote the code,
  * which can hold the question, so only its first line ("ZeroDivisionError: division by zero") is
- * kept. fetch errors name the site, which can come from the question, so sites and addresses go.
+ * kept. Other errors can name the site, which can come from the question, so sites and addresses
+ * go. What an MCP server says about a call can quote anything in it, so none of that is kept.
  */
 function toolError(name: string, error: string): string {
   let line = error.split("\n")[0] ?? "";
-  if (name === "fetch") line = line.replace(URL_OR_HOST, "[site]").replace(IP_ADDRESS, "[address]");
+  if (name === "mcp_call") return "the call failed";
+  if (name !== "run_code") line = line.replace(URL_OR_HOST, "[site]").replace(IP_ADDRESS, "[address]");
   return redact(line, MAX_TOOL_ERROR_CHARS);
 }
 

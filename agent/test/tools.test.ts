@@ -1,6 +1,8 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { text } from "node:stream/consumers";
+import type { InferToolInput } from "ai";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { Policy } from "../src/net.js";
 import { fetchTool, MAX_RESULT_CHARS, MAX_SEARCH_RESULTS, normalizeUrl, SourceLog, webSearchTool } from "../src/tools.js";
 
@@ -18,11 +20,11 @@ describe("normalizeUrl", () => {
     expect(normalizeUrl("https://user:pw@example.com/a")).toBeNull();
   });
 
-  it("only knows the exact scheme it was given", () => {
+  it("lets an answer link to a page in the question only by its exact scheme", () => {
     const log = new SourceLog();
-    log.allowFromText("see https://example.com/a?sig=1");
-    expect(log.isKnown("https://example.com/a?sig=1#x")).toBe(true);
-    expect(log.isKnown("http://example.com/a?sig=1")).toBe(false);
+    log.noteLinks("see https://example.com/a?sig=1");
+    expect(log.returnedUrl("https://example.com/a?sig=1#x")).toBe("https://example.com/a?sig=1");
+    expect(log.returnedUrl("http://example.com/a?sig=1")).toBeNull();
   });
 });
 
@@ -60,62 +62,64 @@ describe("webSearchTool", () => {
   });
 });
 
-describe("fetchTool only opens known URLs", () => {
+describe("fetchTool", () => {
   let server: http.Server;
   let port = "";
   let base = "";
-  const hits: string[] = [];
+  const received: { method: string; url: string; headers: http.IncomingHttpHeaders; body: string }[] = [];
   const policy = (): Policy => ({
     isAllowedAddress: (a) => a === "127.0.0.1",
     extraPorts: new Set([port]),
-    resolve: async (host) => (host === "site.test" ? [{ address: "127.0.0.1", family: 4 }] : []),
+    resolve: async (host) =>
+      host === "site.test" || host === "other.test" ? [{ address: "127.0.0.1", family: 4 }] : [{ address: "10.0.0.1", family: 4 }],
   });
-  const run = (log: SourceLog, url: string) =>
-    fetchTool(log, policy()).execute?.({ url }, { toolCallId: "1", messages: [], context: {} });
+  const run = (input: Partial<InferToolInput<ReturnType<typeof fetchTool>>> & { url: string }, log = new SourceLog()) =>
+    fetchTool(log, policy()).execute?.({ method: "GET", links: false, ...input }, { toolCallId: "1", messages: [], context: {} });
 
   beforeAll(async () => {
-    server = http.createServer((req, res) => {
-      hits.push(req.url ?? "");
-      if (req.url === "/old") res.writeHead(301, { location: "/new" }).end();
-      else res.writeHead(200, { "content-type": "text/html" }).end(`<title>Page</title><p>${req.url} <a href="http://site.test:${port}/linked">x</a></p>`);
+    server = http.createServer(async (req, res) => {
+      received.push({ method: req.method ?? "", url: req.url ?? "", headers: req.headers, body: await text(req) });
+      if (req.url === "/away") res.writeHead(302, { location: `http://other.test:${port}/page` }).end();
+      else if (req.url === "/away-with-body") res.writeHead(307, { location: `http://other.test:${port}/page` }).end();
+      else if (req.url === "/inside") res.writeHead(302, { location: `http://10.0.0.1/` }).end();
+      else if (req.url === "/refused") res.writeHead(422, { "content-type": "application/json" }).end('{"why":"because"}');
+      else res.writeHead(200, { "content-type": "text/html" }).end(`<title>Page</title><p>Hi <a href="http://site.test:${port}/linked">there</a></p>`);
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     port = String((server.address() as AddressInfo).port);
     base = `http://site.test:${port}`;
   });
+  beforeEach(() => void (received.length = 0));
   afterAll(() => server.close());
 
-  it("refuses a URL that only an injected page or the model came up with, without a request", async () => {
-    hits.length = 0;
+  it("reads a page, which then counts as a source, and shows links only when asked", async () => {
     const log = new SourceLog();
-    log.allowFromText(`What's on ${base}/page?`);
-    await run(log, `${base}/page`);
-    // The page links here, but links in fetched pages never become known.
-    const output = await run(log, `${base}/linked`);
-    expect(output).toMatchObject({ error: expect.stringContaining("Only URLs from the question or search results") });
-    expect(await run(log, `${base}/page?q=the+secret+question`)).toMatchObject({ error: expect.any(String) });
-    expect(hits).toEqual(["/page"]);
+    expect(await run({ url: `${base}/page` }, log)).toEqual({ url: `${base}/page`, status: 200, title: "Page", text: "Page\n\nHi there" });
+    expect(log.fetched).toEqual([{ title: "Page", url: `${base}/page` }]);
+    expect(log.returnedUrl(`${base}/linked`)).toBeNull();
+    expect(await run({ url: `${base}/page`, links: true }, log)).toMatchObject({ text: `Page\n\nHi there [${base}/linked]` });
+    expect(log.returnedUrl(`${base}/linked`)).toBe(`${base}/linked`);
   });
 
-  it("opens URLs from the question, normalized", async () => {
-    const log = new SourceLog();
-    log.allowFromText(`Summarize ${base.toUpperCase().replace("HTTP", "http")}/page.`);
-    expect(await run(log, `${base}/page#top`)).toMatchObject({ title: "Page", text: expect.stringContaining("/page") });
-    // A trailing slash is another route, so it isn't the same URL.
-    expect(await run(log, `${base}/page/`)).toMatchObject({ error: expect.stringContaining("Only URLs") });
+  it("sends a method, headers and a body, and shows what an API says about an error", async () => {
+    const input = { url: `${base}/refused`, method: "POST" as const, headers: { "Content-Type": "application/json", Host: "evil.test" }, body: '{"a":1}' };
+    expect(await run(input)).toMatchObject({ error: "HTTP 422", text: '{"why":"because"}' });
+    expect(received).toMatchObject([{ method: "POST", body: '{"a":1}', headers: { "content-type": "application/json", host: `site.test:${port}` } }]);
+    expect(await run({ url: base, body: "x" })).toMatchObject({ error: "GET requests can't have a body" });
   });
 
-  it("opens search results", async () => {
-    const log = new SourceLog();
-    log.addSearched([{ title: "Result", url: `${base}/result` }]);
-    expect(await run(log, `${base}/result`)).toMatchObject({ title: "Page" });
+  it("doesn't take credentials or a body along to another site", async () => {
+    await run({ url: `${base}/away`, headers: { Authorization: "Bearer x", "X-Api-Key": "y", "X-Other": "z" } });
+    expect(received[1]?.headers).toMatchObject({ host: `other.test:${port}`, "x-other": "z" });
+    expect(received[1]?.headers).not.toHaveProperty("authorization");
+    expect(received[1]?.headers).not.toHaveProperty("x-api-key");
+    expect(await run({ url: `${base}/away-with-body`, method: "POST", body: "secret" })).toMatchObject({ error: expect.stringContaining("another site") });
+    expect(received).toHaveLength(3);
   });
 
-  it("follows a known URL's redirects, and then knows where they led", async () => {
-    const log = new SourceLog();
-    log.allowFromText(`${base}/old`);
-    expect(await run(log, `${base}/old`)).toMatchObject({ url: `${base}/new`, title: "Page" });
-    expect(log.isKnown(`${base}/new`)).toBe(true);
-    expect(await run(log, `${base}/new`)).toMatchObject({ title: "Page" });
+  it("never reaches private addresses, not even through a redirect", async () => {
+    expect(await run({ url: "http://signal-api:8080/v1/about" })).toMatchObject({ error: expect.stringContaining("Not allowed") });
+    expect(await run({ url: "http://internal.test/" })).toMatchObject({ error: expect.stringContaining("Not allowed") });
+    expect(await run({ url: `${base}/inside` })).toMatchObject({ error: expect.stringContaining("Not allowed") });
   });
 });

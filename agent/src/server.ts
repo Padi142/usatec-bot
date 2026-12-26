@@ -1,37 +1,40 @@
 /**
- * The /ask web-research agent, for the bot on the compose network only.
+ * The agent behind mentions and /ask, for the bot on the compose network only.
  *
- *   POST /ask {question, quote?: {text?, raw?, picture?}, model?} -> 200 {answer, sources: [{title, url}], search, model}
- *   GET /health -> 200 {ok: true, search, code}
+ *   POST /ask {question, sender?, picture?, quote?: {text?, raw?, picture?}, model?}
+ *     -> 200 with one JSON object per line, as things happen:
+ *        {type: "approval", id, action}  the group has to confirm this, see below
+ *        {type: "answer", answer, sources: [{title, url}], search, model, notices, images}
+ *        {type: "error", error, report, notices}  tools_unsupported, model_error, empty_answer or timeout
+ *   POST /approvals/<id> {approved} -> 200 {ok: true}, or 404 when it's no longer waiting
+ *   GET /health -> 200 {ok: true, search, code, browser}
  *
- * quote is the group chat message the question replies to, see AskRequest.
- *
- * Errors are {error: code} with 400 (bad request), 413 (too big), 422 (tools_unsupported),
- * 429 (busy), 502 (model_error, empty_answer) or 504 (timeout). Failed questions also have
- * {report}: plain text saying what went wrong, which the bot posts in the group.
+ * The last line is always the answer or an error. report is plain text saying what went wrong,
+ * which the bot posts in the group. Requests refused right away get {error} with 400 (bad
+ * request), 413 (too big) or 429 (busy) instead.
  */
 
+import { randomUUID } from "node:crypto";
 import http from "node:http";
 import { pathToFileURL } from "node:url";
-import { AskError, AskRequest, createAsk, type Ask } from "./agent.js";
+import { z } from "zod";
+import { AskError, AskRequest, createAsk, type Ask, type Capabilities } from "./agent.js";
+import { createMcpServers } from "./mcp/servers.js";
 import { redact } from "./redact.js";
 import { startE2bSandbox } from "./sandbox.js";
 import { formatFailure } from "./report.js";
+import { Store } from "./store.js";
 
 /**
- * The bot sends at most 6000 characters: a 1000-character question, and a quote of 2000 in text,
- * 2000 in raw and 1000 in picture. JSON takes at most 6 bytes for one (\u0001), so 36 KB.
+ * The bot sends at most 9200 characters: a 4000-character question, a name of 200, a picture of
+ * 1000, and a quote of 2000 in raw and 2000 in text and picture together. JSON takes at most
+ * 6 bytes for one (\u0001), so under 64 KB.
  */
 export const MAX_BODY_BYTES = 64 * 1024;
-/** Questions answered at once. The bot has its own limit too; this caps anything else on the network. */
+/** Questions answered at once. The bot has its own limits too; this caps anything else on the network. */
 export const MAX_CONCURRENT = 2;
-
-const STATUS: Record<AskError["code"], number> = {
-  tools_unsupported: 422,
-  timeout: 504,
-  model_error: 502,
-  empty_answer: 502,
-};
+/** How long the group has to confirm an action. It counts towards the question's time limit. */
+export const APPROVAL_TIMEOUT_MS = 180_000;
 
 function send(res: http.ServerResponse, status: number, body: object): void {
   res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
@@ -52,11 +55,14 @@ async function readBody(req: http.IncomingMessage): Promise<string> {
 }
 
 /** The request handler, separate from listening so tests can drive it. */
-export function createHandler(ask: Ask, { search, code, defaultModel }: { search: boolean; code: boolean; defaultModel: string }) {
+export function createHandler(ask: Ask, { defaultModel, ...capabilities }: Capabilities & { defaultModel: string }) {
   let running = 0;
+  /** Actions waiting for the group, by id. */
+  const approvals = new Map<string, (approved: boolean) => void>();
   return async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
-    if (req.method === "GET" && req.url === "/health") return send(res, 200, { ok: true, search, code });
-    if (req.url !== "/ask") return send(res, 404, { error: "not_found" });
+    if (req.method === "GET" && req.url === "/health") return send(res, 200, { ok: true, ...capabilities });
+    const approvalId = /^\/approvals\/([0-9a-f-]{36})$/.exec(req.url ?? "")?.[1];
+    if (req.url !== "/ask" && approvalId === undefined) return send(res, 404, { error: "not_found" });
     if (req.method !== "POST") return send(res, 405, { error: "method_not_allowed" });
 
     let json: unknown;
@@ -64,6 +70,14 @@ export function createHandler(ask: Ask, { search, code, defaultModel }: { search
       json = JSON.parse(await readBody(req));
     } catch (err) {
       return send(res, err instanceof TooLarge ? 413 : 400, { error: err instanceof TooLarge ? "too_large" : "invalid_json" });
+    }
+    if (approvalId !== undefined) {
+      const decision = z.strictObject({ approved: z.boolean() }).safeParse(json);
+      if (!decision.success) return send(res, 400, { error: "invalid_request" });
+      const decide = approvals.get(approvalId);
+      if (decide === undefined) return send(res, 404, { error: "not_found" });
+      decide(decision.data.approved);
+      return send(res, 200, { ok: true });
     }
     const parsed = AskRequest.safeParse(json);
     if (!parsed.success) return send(res, 400, { error: "invalid_request", issues: parsed.error.issues.map((i) => i.message) });
@@ -74,10 +88,30 @@ export function createHandler(ask: Ask, { search, code, defaultModel }: { search
     const abort = new AbortController();
     res.on("close", () => abort.abort());
     const started = Date.now();
+    res.writeHead(200, { "content-type": "application/x-ndjson" });
+    // The bot's HTTP client also ends lines at these characters, which JSON leaves as they are.
+    const line = (event: object) =>
+      JSON.stringify(event).replace(/[\u0085\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+    const emit = (event: object) => void (res.writableEnded || res.write(`${line(event)}\n`));
+    const approve = (action: string, timeLeftMs: number) =>
+      new Promise<boolean>((resolve) => {
+        const id = randomUUID();
+        const decide = (approved: boolean) => {
+          clearTimeout(timer);
+          abort.signal.removeEventListener("abort", decline);
+          approvals.delete(id);
+          resolve(approved);
+        };
+        const decline = () => decide(false);
+        const timer = setTimeout(decline, Math.min(APPROVAL_TIMEOUT_MS, timeLeftMs));
+        abort.signal.addEventListener("abort", decline);
+        approvals.set(id, decide);
+        emit({ type: "approval", id, action });
+      });
     try {
-      const answer = await ask(parsed.data, abort.signal);
+      const answer = await ask(parsed.data, { signal: abort.signal, approve });
       console.log(`ask ok model=${answer.model} sources=${answer.sources.length} ms=${Date.now() - started}`);
-      send(res, 200, answer);
+      emit({ type: "answer", ...answer });
     } catch (err) {
       const error = err instanceof AskError ? err : new AskError("model_error", redact(String(err)), { type: err instanceof Error ? err.name : typeof err });
       const { status, type, retries, tools } = error.upstream;
@@ -87,9 +121,10 @@ export function createHandler(ask: Ask, { search, code, defaultModel }: { search
           `tries=${retries ?? 1} tools=${tools?.join(",") || "-"} ms=${ms}`, // no upstream text: it can echo the question or a key
       );
       const report = formatFailure(error, parsed.data.model ?? defaultModel, ms);
-      if (!res.headersSent) send(res, STATUS[error.code], { error: error.code, report });
+      emit({ type: "error", error: error.code, report, notices: error.notices });
     } finally {
       running--;
+      res.end();
     }
   };
 }
@@ -103,6 +138,8 @@ function required(name: string): string {
 function main(): void {
   const exaApiKey = process.env["EXA_API_KEY"]?.trim() || undefined;
   const e2bApiKey = process.env["E2B_API_KEY"]?.trim() || undefined;
+  const browserURL = process.env["BROWSER_URL"]?.trim().replace(/\/+$/, "") || undefined;
+  const store = new Store(process.env["DB_PATH"]?.trim() || "agent.db");
   const defaultModel = process.env["ASK_MODEL"]?.trim() || "agentic";
   const ask = createAsk({
     baseURL: (process.env["LLM_BASE_URL"]?.trim() || "https://llm.ai.e-infra.cz/v1").replace(/\/+$/, ""),
@@ -110,9 +147,17 @@ function main(): void {
     defaultModel,
     exaApiKey,
     startSandbox: e2bApiKey === undefined ? undefined : startE2bSandbox(e2bApiKey),
+    store,
+    mcp: createMcpServers(store),
+    browserURL,
   });
   const port = Number(process.env["PORT"] ?? 8787);
-  const handler = createHandler(ask, { search: exaApiKey !== undefined, code: e2bApiKey !== undefined, defaultModel });
+  const handler = createHandler(ask, {
+    search: exaApiKey !== undefined,
+    code: e2bApiKey !== undefined,
+    browser: browserURL !== undefined,
+    defaultModel,
+  });
   http
     .createServer((req, res) => {
       handler(req, res).catch((err: unknown) => {
@@ -122,8 +167,8 @@ function main(): void {
     })
     .listen(port, () =>
       console.log(
-        `ask agent listening on :${port}, web search ${exaApiKey ? "on" : "off (EXA_API_KEY is unset)"}, ` +
-          `code sandbox ${e2bApiKey ? "on" : "off (E2B_API_KEY is unset)"}`,
+        `agent listening on :${port}, web search ${exaApiKey ? "on" : "off (EXA_API_KEY is unset)"}, ` +
+          `code sandbox ${e2bApiKey ? "on" : "off (E2B_API_KEY is unset)"}, browser ${browserURL ? "on" : "off (BROWSER_URL is unset)"}`,
       ),
     );
 }

@@ -23,7 +23,7 @@ describe("AskRequest", () => {
     { question: "" },
     { question: "   " },
     { question: 42 },
-    { question: "x".repeat(2001) },
+    { question: "x".repeat(8001) },
     { question: "q", quote: "Pepa" },
     { question: "q", quote: { text: "x".repeat(4001) } },
     { question: "q", quote: { author: "Pepa" } },
@@ -97,19 +97,23 @@ describe("handler", () => {
   afterEach(() => server?.close());
 
   async function start(ask: Ask): Promise<string> {
-    server = http.createServer(createHandler(ask, { search: false, code: false, defaultModel: "agentic" }));
+    server = http.createServer(createHandler(ask, { search: false, code: false, browser: false, defaultModel: "agentic" }));
     await new Promise<void>((resolve) => server?.listen(0, "127.0.0.1", resolve));
     return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   }
 
-  const ok: Ask = async ({ model }) => ({ answer: "hi", sources: [], search: false, model: model ?? "agentic" });
+  const ok: Ask = async ({ model }) => ({ answer: "hi", sources: [], search: false, model: model ?? "agentic", notices: [], images: [] });
+  const events = async (response: Response) =>
+    (await response.text()).trimEnd().split("\n").map((line): unknown => JSON.parse(line));
   const post = (url: string, body: string) => fetch(`${url}/ask`, { method: "POST", body });
 
   it("answers a valid request", async () => {
     const url = await start(ok);
     const response = await post(url, JSON.stringify({ question: "q", model: "glm" }));
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ answer: "hi", sources: [], search: false, model: "glm" });
+    expect(await events(response)).toEqual([
+      { type: "answer", answer: "hi", sources: [], search: false, model: "glm", notices: [], images: [] },
+    ]);
   });
 
   it("rejects bad requests", async () => {
@@ -123,24 +127,54 @@ describe("handler", () => {
 
   it("fits the bot's longest request, even when JSON escapes every character", async () => {
     const url = await start(ok);
-    // The bot's limits: 1000 characters of question, 2000 of quoted text and raw text, 1000 of picture.
+    // The bot's limits, see MAX_BODY_BYTES.
     const worst = (n: number) => "\u0001".repeat(n);
-    const body = JSON.stringify({ question: worst(1000), quote: { text: worst(2000), raw: worst(2000), picture: worst(1000) } });
+    const body = JSON.stringify({
+      question: worst(4000), sender: worst(200), picture: worst(1000), quote: { text: worst(1000), raw: worst(2000), picture: worst(1000) },
+    });
     expect(Buffer.byteLength(body)).toBeGreaterThan(32 * 1024);
     expect((await post(url, body)).status).toBe(200);
   });
 
-  it.each([
-    ["tools_unsupported", 422],
-    ["timeout", 504],
-    ["model_error", 502],
-  ] as const)("maps %s to %i", async (code, status) => {
+  it("ends with the error and a report when a question fails", async () => {
     const url = await start(async () => {
-      throw new AskError(code, "nope");
+      throw new AskError("timeout", "nope");
     });
+    expect(await events(await post(url, JSON.stringify({ question: "q" })))).toEqual([
+      { type: "error", error: "timeout", report: expect.stringContaining("Details: timeout, agentic"), notices: [] },
+    ]);
+  });
+
+  it("never sends a character inside an event that the bot would read as the end of a line", async () => {
+    const answer = "a\u2028b\u2029c\u0085d\ne";
+    const url = await start(async (request) => ({ ...(await ok(request)), answer }));
+    const body = await (await post(url, JSON.stringify({ question: "q" }))).text();
+    expect(body).not.toMatch(/[\u2028\u2029\u0085]/);
+    expect(JSON.parse(body)).toMatchObject({ answer });
+  });
+
+  it("declines an action when there's no time left to wait", async () => {
+    const url = await start(async (request, options) => ({
+      ...(await ok(request)), answer: (await options?.approve?.("Buy cheese", 20)) ? "Bought" : "Didn't",
+    }));
+    expect((await events(await post(url, JSON.stringify({ question: "q" })))).at(-1)).toMatchObject({ answer: "Didn't" });
+  });
+
+  it.each([true, false])("waits for the group to confirm an action (%s)", async (approved) => {
+    const url = await start(async (request, options) => {
+      const confirmed = await options?.approve?.("Buy cheese", 10_000);
+      return { ...(await ok(request)), answer: confirmed ? "Bought" : "Didn't" };
+    });
+    const decide = (id: string) => fetch(`${url}/approvals/${id}`, { method: "POST", body: JSON.stringify({ approved }) });
     const response = await post(url, JSON.stringify({ question: "q" }));
-    expect(response.status).toBe(status);
-    expect(await response.json()).toEqual({ error: code, report: expect.stringContaining(`Details: ${code}, agentic`) });
+    const reader = response.body?.pipeThrough(new TextDecoderStream()).getReader();
+    const first = JSON.parse((await reader?.read())?.value ?? "") as { id: string };
+    expect(first).toEqual({ type: "approval", id: expect.any(String), action: "Buy cheese" });
+    expect((await decide("00000000-0000-0000-0000-000000000000")).status).toBe(404);
+    expect((await decide(first.id)).status).toBe(200);
+    expect(JSON.parse((await reader?.read())?.value ?? "")).toMatchObject({ type: "answer", answer: approved ? "Bought" : "Didn't" });
+    // Only the first decision counts.
+    expect((await decide(first.id)).status).toBe(404);
   });
 
   it("turns away requests past the concurrency limit", async () => {

@@ -4,15 +4,15 @@ export const MAX_PAGE_CHARS = 20_000;
 
 const TEXT_TYPES = new Set(["text/plain", "text/markdown", "application/json", "text/csv", "application/xml", "text/xml"]);
 
-/** Readable text of a page, or null for content that isn't text, like images and PDFs. */
-export function readableText(contentType: string, body: Buffer): { title: string | null; text: string } | null {
+/** Readable text of a page, with its links' addresses if wanted, or null for content that isn't text, like images and PDFs. */
+export function readableText(contentType: string, body: Buffer, links = false): { title: string | null; text: string } | null {
   const raw = body.toString("utf8");
   if (contentType === "text/html" || contentType === "application/xhtml+xml" || contentType === "") {
     const title = /<title[^>]*>([^<]*)<\/title>/i.exec(raw)?.[1]?.trim() || null;
     const text = convert(raw, {
       wordwrap: false,
       selectors: [
-        { selector: "a", options: { ignoreHref: true } },
+        { selector: "a", options: { ignoreHref: !links } },
         { selector: "img", format: "skip" },
         { selector: "nav", format: "skip" },
         { selector: "header", format: "skip" },
@@ -23,7 +23,7 @@ export function readableText(contentType: string, body: Buffer): { title: string
     });
     return { title: title === null ? null : convert(title), text: collapse(text) };
   }
-  if (TEXT_TYPES.has(contentType) || contentType.startsWith("text/")) return { title: null, text: collapse(raw) };
+  if (TEXT_TYPES.has(contentType) || contentType.startsWith("text/") || contentType.endsWith("+json") || contentType.endsWith("+xml")) return { title: null, text: collapse(raw) };
   return null;
 }
 

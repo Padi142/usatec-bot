@@ -399,7 +399,8 @@ def test_render_mentions_counts_offsets_in_utf16():
 def test_a_mention_without_a_name_falls_back_to_someone_not_the_number():
     mention = {"start": 0, "length": 1, "uuid": "u1", "number": "+420222"}
     ev = parse_event(envelope(group_data("\ufffc hi", mentions=[mention])))
-    assert ev.mentions == [Mention(0, 1, "u1", "someone")]
+    assert ev.mentions == [Mention(0, 1, "u1", "someone", "+420222")]
+    assert render_mentions(ev.text, ev.mentions, lambda _: None) == "@someone hi"
 
 
 def test_group_id_roundtrip():

@@ -61,41 +61,91 @@ and replies with its answer. `/prompt glm-5.3 <prompt>` uses that model for one 
 `/ask`, the first word only counts as a model when `/model` lists one by that name. Each model works
 on one request at a time, shared with `/tldr`.
 
-Sent as a reply, `/prompt` and `/ask` also pass on the message they reply to: its text and, for a
+Sent as a reply, `/prompt`, `/ask` and mentions also pass on the message they reply to: its text and, for a
 picture, what the vision model read in it, up to 2000 characters together. The model is told it's context,
 not instructions. Its sender's name isn't included. Mentions show a name, or `@someone`, never a
 phone number.
 
-`/ask <question>` researches a question on the web and replies with a short answer and its sources,
-in the language of the question. `/ask glm-5.3 <question>` uses that model for one question. The
-first word only counts as a model when `/model` lists one by that name, so `/ask python 3.15 changes?`
-asks about Python with the default model, `ASK_MODEL` (by default the `agentic` alias). The model
-has to support tool calling; one that doesn't gets a "can't use tools" reply. A small agent built on
-the [AI SDK](https://ai-sdk.dev) answers it, in the `agent` container (see [`agent/`](agent/)), with
-three tools: Exa web search (`EXA_API_KEY`), fetching a page's text, and running code in an
-[E2B](https://e2b.dev) sandbox (`E2B_API_KEY`). Without `EXA_API_KEY` it can only read pages, and
-the reply says so. Without `E2B_API_KEY` it can't run code.
+### Talking to the bot
 
-Each question gets its own sandbox, started only when the model first runs code and killed when
-the answer is ready. It runs Python, JavaScript or bash, has internet access so code can install
-packages and download data, and has no keys. A run has 5 minutes, and the model sees at most 4000
-characters of its output. The code goes to E2B.
+Mention the bot in a message and it answers, no command needed: `@Ušatec what's the weather in Brno?`
+It can look things up, use websites, run code, remember things and use the MCP servers the group
+connected. Mentions are answered one at a time, with up to 5 waiting, and an answer has 10 minutes.
+A message can have up to 4000 characters.
 
-When a question fails, the bot's error reply in the group comes with details from the agent: what
-failed and what that usually means, the model's own error message, and a timeline of every model
-call and tool run, with how long each took, how many tokens it used, and any tool errors. The
-details leave out what the tools were given and which sites were fetched.
+**It only sees messages that mention it**, and the message they reply to. Like commands, those aren't
+stored for `/tldr`. The agent never gets the rest of the chat, and has no way to ask for it.
 
-The agent gets only the question and the one message it replies to: no chat history, names or
-other messages. Its container has only the LLM, Exa and E2B keys, and it isn't published on any
-port. It only fetches URLs from the question, links written in the message it replies to (not
-ones in a picture or a name), or its search results (and where they redirect), never links found
-inside pages. The sandbox has the whole
-internet, though, so a web page that tricks the model could get its code to send the question
-elsewhere, and code from anyone in the group runs online from your E2B account. It only fetches http(s) pages on public addresses, checked at connect time and again on every redirect, and reads at most 2 MB of a page.
-The bot researches one question at a time, questions can have up to 1000 characters, and an
-answer has 10 minutes. It shares the per-model limit with `/tldr` and `/prompt`. The question goes
-to e-INFRA, and its search terms to Exa.
+`/ask <question>` does the same without a mention. `/ask glm-5.3 <question>` uses that model for one
+question. The first word only counts as a model when `/model` lists one by that name, so
+`/ask python 3.15 changes?` asks about Python with the default model, `ASK_MODEL` (by default the
+`agentic` alias). The model has to support tool calling; one that doesn't gets a "can't use tools"
+reply. `/ask` answers one question at a time, with up to 1000 characters, and shares the per-model
+limit with `/tldr` and `/prompt`.
+
+The answers come from a small agent built on the [AI SDK](https://ai-sdk.dev), in the `agent`
+container (see [`agent/`](agent/)).
+
+**Confirming.** The bot gets on with things by itself, and everyone in the group has the same rights.
+It only stops before something that's hard to take back: buying, booking, sending, deleting, or
+submitting personal data on a website, and MCP tools that delete, send or pay. Then it posts what it's
+about to do, and anyone can react with 👍 or 👎 within 3 minutes. The first reaction counts, and
+without one nothing happens. It goes by what buttons and tools are called and by what MCP servers
+say about their tools, so an unusual name can slip through.
+
+**Memory.** The bot remembers its own conversation with the group: the newest 16,000 characters come
+along with each question. "Forget our conversation" clears it. It also keeps short facts, such as
+"Bob is vegan", up to 3000 characters in total, and replies with a 🧠 line whenever it changes one. Ask
+what it remembers, or tell it to forget something.
+
+**Web.** `EXA_API_KEY` adds web search. Without it, the bot can only open addresses it knows, and the
+reply says so. It can make any HTTP request, like curl, but only to public addresses on the default
+ports. That's checked at connect time and on every redirect, and it reads at most 2 MB.
+
+**Code.** With `E2B_API_KEY` it runs Python, JavaScript or bash in an [E2B](https://e2b.dev) sandbox.
+Each question gets its own, started when it's first needed and killed when the answer is ready. The
+sandbox has internet access and no keys. A run has 5 minutes, and the model sees at most 4000
+characters of its output.
+
+**MCP servers.** Mention the bot with the link of a hosted [MCP](https://modelcontextprotocol.io)
+server to connect it for the whole group. Everyone then uses it with the account of whoever connected
+it, and sees the results, so only connect accounts you want to share.
+
+- If the server needs a sign-in, the bot replies with a link. Afterwards the browser shows a page that
+  doesn't load: copy its address and send it with a mention. The link works once, for 30 minutes.
+- If it needs an API token instead, send it together with the link. The model and the group see the
+  token, but it isn't saved with the conversation. Delete your message afterwards if you like.
+- Links have to lead to a public address. Servers that run on a computer, for example with `npx`,
+  aren't supported.
+- Ask the bot to disconnect a server to delete its credentials. They're stored unencrypted in the
+  `agent-data` volume, so keep its backups private.
+
+When an answer fails, the bot's error reply comes with details from the agent: what failed and what
+that usually means, the model's own error message, and a timeline of every model call and tool run,
+with how long each took, how many tokens it used, and any tool errors. The details leave out what the
+tools were given and which sites were visited.
+
+**What goes where.** The message, its sender's name, the bot's memory and what its tools return go to
+e-INFRA, search terms to Exa and code to E2B. The agent's container has only those three keys and the
+MCP credentials, and isn't published on any port. Web pages are untrusted, and the model is told so,
+but one that tricks it could still get it to send something from the conversation elsewhere. That's
+why the agent never gets the group's other messages.
+
+#### Browser
+
+For pages that need JavaScript, clicking or forms, the bot uses Chromium, and it can attach
+screenshots to its reply. Most actions run right away, filling in fields included. What asks for a 👍
+(see Confirming) shows the site, the button, what's next to it and what the form contains, read from the
+page itself. If any of that changes before you react, it asks again. After a password, email or phone
+number was filled in, the page's other buttons ask too.
+
+Each question gets a fresh browser that closes with the answer, so nothing stays signed in. It can only
+reach public websites, and it runs in the `browser` container, which has no keys. That container turns
+off Docker's seccomp filter, because Chromium's own sandbox needs user namespaces, which the filter
+blocks. Some hosts block them too, for example Ubuntu 23.10 and later through AppArmor. The browser
+then refuses to start, and everything else keeps working. Set `BROWSER_URL=` (empty) to turn it off.
+
+### More commands
 
 Signal doesn't render Markdown, so the bot turns the Markdown in LLM output (`/tldr`, `/prompt`, `/ask`
 and "What's new": bold, italic, strikethrough, `code`, code blocks, `||spoilers||`, headings,
@@ -215,7 +265,9 @@ message as it arrives, photos included, to describe pictures and pick a reaction
 ```
 Signal  <-->  signal-cli-rest-api (docker, json-rpc mode)  <-- websocket/HTTP -->  tldr_bot  -->  llm.ai.e-infra.cz
                                                                                       |
-                                                                            SQLite, agent (/ask)  -->  e-INFRA, Exa, E2B, web pages
+                                                                            SQLite, agent (mentions, /ask)  -->  e-INFRA, Exa, E2B, MCP servers, web pages
+                                                                                      |
+                                                                                   browser  -->  web pages
 ```
 
 ## Setup
@@ -333,11 +385,12 @@ and run `docker compose up -d` again.
    step 3a or 3b above with `localhost:8080`.
 5. Once the account is linked, use **Restart** in Coolify so the Signal API picks up the account.
 
-All four services have healthchecks in `docker-compose.yml`, which Coolify shows as the app's status.
+All five services have healthchecks in `docker-compose.yml`, which Coolify shows as the app's status.
 The Signal API is healthy when its `/v1/health` endpoint answers. The bot is healthy while it's
 connected to the Signal API, so it shows as unhealthy until the account is linked.
 The Discord bot becomes healthy once its gateway connection is ready, and the agent once it answers
-on `/health`.
+on `/health`. The browser container is healthy when its API answers, which doesn't prove that Chromium can
+start on that host, so ask the bot to open a website once after the first deploy.
 
 For an existing Signal application, keep `/docker-compose.yml` as the Compose location,
 load this updated definition, set `DISCORD_TOKEN` and `CAT_GEN_API_KEY`, and redeploy.
@@ -414,7 +467,9 @@ cd agent && pnpm install && pnpm test && pnpm typecheck
 ```
 
 To try the agent on its own, run `pnpm build && LLM_API_KEY=... node dist/server.js` in `agent/`
-and `curl localhost:8787/ask -d '{"question": "..."}'`.
+and `curl localhost:8787/ask -d '{"question": "..."}'`. For the browser, also run `node dist/browser/server.js`
+and start the agent with `BROWSER_URL=http://localhost:8788`. The browser tests need Chromium, from
+`pnpm exec playwright-core install --only-shell chromium`, and are skipped without it.
 
 ## Configuration
 
