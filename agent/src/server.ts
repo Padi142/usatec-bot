@@ -25,7 +25,8 @@ import { z } from "zod";
 import { AskError, AskRequest, createAsk, type Ask, type Capabilities } from "./agent.js";
 import { createApprovals, type Approvals } from "./approvals.js";
 import { e2bMachines } from "./mcp/machines.js";
-import { createRepoServers, type ProxyAccess } from "./mcp/repos.js";
+import { loadHomeProxy } from "./home.js";
+import { createRepoServers } from "./mcp/repos.js";
 import { createMcpServers } from "./mcp/servers.js";
 import { redact } from "./redact.js";
 import { startE2bSandbox } from "./sandbox.js";
@@ -140,14 +141,6 @@ function required(name: string): string {
   return value;
 }
 
-/** The optional proxy for MCP servers. It takes all three settings. */
-function proxyAccess(): ProxyAccess | undefined {
-  const [host, tokenId, tokenSecret] = ["PROXY_HOST", "PROXY_TOKEN_ID", "PROXY_TOKEN_SECRET"].map((name) => process.env[name]?.trim());
-  if (!host || !tokenId || !tokenSecret) return undefined;
-  if (!/^[a-z0-9.-]+$/i.test(host)) throw new Error("PROXY_HOST must be a host name, like egress.example.com");
-  return { host, tokenId, tokenSecret };
-}
-
 function main(): void {
   const exaApiKey = process.env["EXA_API_KEY"]?.trim() || undefined;
   const e2bApiKey = process.env["E2B_API_KEY"]?.trim() || undefined;
@@ -156,15 +149,18 @@ function main(): void {
   const approvals = createApprovals();
   const tasks = createTasks(store, approvals);
   const defaultModel = process.env["ASK_MODEL"]?.trim() || "agentic";
+  // The optional home connection, for sites that block data centers. See "The home connection" in the README.
+  const home = loadHomeProxy();
   const ask = createAsk({
     baseURL: (process.env["LLM_BASE_URL"]?.trim() || "https://llm.ai.e-infra.cz/v1").replace(/\/+$/, ""),
     apiKey: required("LLM_API_KEY"),
     defaultModel,
     exaApiKey,
-    startSandbox: e2bApiKey === undefined ? undefined : startE2bSandbox(e2bApiKey),
+    startSandbox: e2bApiKey === undefined ? undefined : startE2bSandbox(e2bApiKey, home),
+    home,
     store,
     mcp: createMcpServers(store, {
-      repos: e2bApiKey === undefined ? undefined : createRepoServers(e2bMachines(e2bApiKey), proxyAccess()),
+      repos: e2bApiKey === undefined ? undefined : createRepoServers(e2bMachines(e2bApiKey), home),
     }),
     tasks,
     browserURL,
@@ -187,7 +183,8 @@ function main(): void {
     .listen(port, () =>
       console.log(
         `agent listening on :${port}, web search ${exaApiKey ? "on" : "off (EXA_API_KEY is unset)"}, ` +
-          `code sandbox ${e2bApiKey ? "on" : "off (E2B_API_KEY is unset)"}, browser ${browserURL ? "on" : "off (BROWSER_URL is unset)"}`,
+          `code sandbox ${e2bApiKey ? "on" : "off (E2B_API_KEY is unset)"}, browser ${browserURL ? "on" : "off (BROWSER_URL is unset)"}, ` +
+          `home connection ${home ? `on (MCP servers: ${home.sites.join(", ")})` : "off"}`,
       ),
     );
 }

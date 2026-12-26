@@ -14,7 +14,11 @@ import { act } from "./actions.js";
 import { ActRequest, CloseRequest } from "./protocol.js";
 import { createBrowserSessions } from "./sessions.js";
 
-const sessions = createBrowserSessions({ executablePath: process.env["BROWSER_EXECUTABLE"]?.trim() || undefined });
+const sessions = createBrowserSessions({
+  executablePath: process.env["BROWSER_EXECUTABLE"]?.trim() || undefined,
+  // The cloudflared container next to this one, see "The home connection" in the README.
+  homeTunnel: process.env["PROXY_TUNNEL"]?.trim() || undefined,
+});
 
 async function answer(req: http.IncomingMessage): Promise<[status: number, body: object]> {
   if (req.method === "GET" && req.url === "/health") return [200, { ok: true }];

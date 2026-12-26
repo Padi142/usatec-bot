@@ -1,6 +1,6 @@
 import { chromium, type Browser, type Page } from "playwright-core";
 import { createQueue } from "../queue.js";
-import { createEgressProxy, type EgressOptions, type EgressProxy } from "./egress.js";
+import { createEgressProxy, type EgressOptions, type EgressProxy, type Upstream } from "./egress.js";
 
 export const LIMITS = {
   /** Each one is a browser of its own, at roughly 200 to 400 MB. */
@@ -68,12 +68,18 @@ type OpenSession = Session & {
 };
 
 /** Runs isolated browsers that share nothing, live only in memory and end by themselves. */
-export function createBrowserSessions(options: { executablePath?: string | undefined; egress?: Partial<EgressOptions> } = {}) {
+export function createBrowserSessions(options: {
+  executablePath?: string | undefined;
+  egress?: Partial<EgressOptions>;
+  /** Where the tunnel to the home proxy listens, as host:port. Without it, sessions can't use the home connection. */
+  homeTunnel?: string | undefined;
+} = {}) {
   const sessions = new Map<string, OpenSession>();
   // One start at a time, so parallel actions can't exceed the limit or start the same session twice.
   const startInOrder = createQueue();
 
-  async function start(id: string, background: boolean): Promise<OpenSession> {
+  async function start(id: string, background: boolean, home: Omit<Upstream, "address"> | undefined): Promise<OpenSession> {
+    if (home !== undefined && options.homeTunnel === undefined) throw new BrowserError("The home connection isn't set up for the browser. Go on without it");
     while (sessions.size >= LIMITS.sessions) {
       if (background) throw new BrowserError("Other questions are using the browser right now. Go on without it, or try again later");
       const all = [...sessions.values()];
@@ -81,7 +87,8 @@ export function createBrowserSessions(options: { executablePath?: string | undef
       const oldest = (jobs.length > 0 ? jobs : all).reduce((a, b) => (a.lastUsed <= b.lastUsed ? a : b));
       await oldest.close("The browser was closed to make room for a newer one");
     }
-    const proxy = await createEgressProxy({ maxBytes: LIMITS.bytesPerSession, ...options.egress });
+    const upstream = home && options.homeTunnel !== undefined ? { ...home, address: options.homeTunnel } : undefined;
+    const proxy = await createEgressProxy({ maxBytes: LIMITS.bytesPerSession, ...options.egress, ...(upstream ? { upstream } : {}) });
     let browser: Browser;
     try {
       browser = await chromium.launch({
@@ -165,8 +172,8 @@ export function createBrowserSessions(options: { executablePath?: string | undef
    * Run one task at a time in a session, started if there's none and `create` is set. A task that takes
    * too long ends the session: that's the only way to be sure the page does nothing more.
    */
-  async function use<T>(id: string, create: boolean, task: (session: Session) => Promise<T>, background = false): Promise<T> {
-    const session = await startInOrder(async () => sessions.get(id) ?? (create ? await start(id, background) : undefined));
+  async function use<T>(id: string, create: boolean, task: (session: Session) => Promise<T>, background = false, home?: Omit<Upstream, "address">): Promise<T> {
+    const session = await startInOrder(async () => sessions.get(id) ?? (create ? await start(id, background, home) : undefined));
     if (session === undefined) throw new BrowserError("No page is open. Open one with browser_open first");
     return session.inOrder(async () => {
       session.touch();

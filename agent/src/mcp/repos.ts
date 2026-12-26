@@ -8,7 +8,9 @@
 
 import { randomUUID } from "node:crypto";
 import type { JSONRPCMessage, Transport } from "@modelcontextprotocol/client";
+import { INSTALL_CLOUDFLARED, proxyEnvironment, proxyUrl, signGrant, startTunnel, tunnelEnvironment, WAIT_FOR_TUNNEL, type HomeProxy } from "../home.js";
 import { createQueue } from "../queue.js";
+import { hideAll } from "../redact.js";
 import { exchange, listTools, McpError, requestCall, type McpTool } from "./connection.js";
 import type { Machine, Machines } from "./machines.js";
 
@@ -35,25 +37,19 @@ export type RepoSpec = {
   proxy?: boolean | undefined;
 };
 
-/**
- * A proxy behind Cloudflare Access, for sites that block data centers. It runs elsewhere, on a home connection,
- * and decides itself which sites it lets through: a server could read this token, since it runs next to the tunnel.
- */
-export type ProxyAccess = { host: string; tokenId: string; tokenSecret: string };
-
-const PROXY_URL = "http://127.0.0.1:1080";
-/** Stands for PROXY_URL in a server's environment, for one that has a variable of its own for it. */
+/** Stands for the proxy's URL in a server's environment, for one that has a variable of its own for it. */
 const PROXY_PLACEHOLDER = "{{proxy}}";
-const CLOUDFLARED = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64";
 
-/** A server's environment, with the proxy where it wants it, or without any trace of it. */
-function environment({ env, proxy }: RepoSpec): Record<string, string> {
-  if (!proxy) return Object.fromEntries(Object.entries(env).filter(([, value]) => !value.includes(PROXY_PLACEHOLDER)));
-  const usual = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"].flatMap((name) => [[name, PROXY_URL], [name.toLowerCase(), PROXY_URL]]);
+/**
+ * A server's environment, with the proxy where it wants it, or without any trace of it. A server could read the
+ * tunnel's token, since it runs next to it, so its credentials only cover the sites in PROXY_SITES.
+ */
+function environment({ env, repo }: RepoSpec, proxy: HomeProxy | undefined): Record<string, string> {
+  if (proxy === undefined) return Object.fromEntries(Object.entries(env).filter(([, value]) => !value.includes(PROXY_PLACEHOLDER)));
+  const credentials = signGrant(proxy.secret, { server: repo, hosts: proxy.sites });
   return {
-    ...Object.fromEntries(usual),
-    NO_PROXY: "localhost,127.0.0.1",
-    ...Object.fromEntries(Object.entries(env).map(([name, value]) => [name, value.replaceAll(PROXY_PLACEHOLDER, PROXY_URL)])),
+    ...proxyEnvironment(credentials),
+    ...Object.fromEntries(Object.entries(env).map(([name, value]) => [name, value.replaceAll(PROXY_PLACEHOLDER, proxyUrl(credentials))])),
   };
 }
 
@@ -172,7 +168,7 @@ const until = <T>(work: Promise<T>, signal: AbortSignal | undefined) =>
     }),
   ]);
 
-export function createRepoServers(machines: Machines, proxy?: ProxyAccess) {
+export function createRepoServers(machines: Machines, proxy?: HomeProxy) {
   // Two calls must not both start a server that stopped. Other servers don't have to wait for that.
   const queues = new Map<string, ReturnType<typeof createQueue>>();
   const queueFor = (repo: string) => {
@@ -185,12 +181,10 @@ export function createRepoServers(machines: Machines, proxy?: ProxyAccess) {
   async function openTunnel(machine: Machine): Promise<number> {
     if (proxy === undefined) throw new McpError("The proxy isn't set up any more. Turn it off for this server.");
     const root = { env: {}, root: true };
-    const installed = await machine.run(`command -v cloudflared || (curl -fsSL -o /usr/local/bin/cloudflared ${CLOUDFLARED} && chmod +x /usr/local/bin/cloudflared)`, { ...root, timeoutMs: 60_000 });
+    const installed = await machine.run(INSTALL_CLOUDFLARED, { ...root, timeoutMs: 60_000 });
     if (installed.exitCode !== 0) throw new McpError(`Installing cloudflared for the proxy failed:\n${tail(installed.output)}`);
-    const pid = await machine.spawn(`exec cloudflared access tcp --hostname ${proxy.host} --url 127.0.0.1:1080 >/tmp/cloudflared.log 2>&1`, {
-      TUNNEL_SERVICE_TOKEN_ID: proxy.tokenId, TUNNEL_SERVICE_TOKEN_SECRET: proxy.tokenSecret,
-    }, true);
-    const ready = await machine.run("for i in $(seq 100); do (echo > /dev/tcp/127.0.0.1/1080) 2>/dev/null && exit 0; sleep 0.1; done; cat /tmp/cloudflared.log; exit 1 # cloudflared", { ...root, timeoutMs: 30_000 });
+    const pid = await machine.spawn(startTunnel(proxy), tunnelEnvironment(proxy), true);
+    const ready = await machine.run(WAIT_FOR_TUNNEL, { ...root, timeoutMs: 30_000 });
     if (ready.exitCode !== 0) throw new McpError(`The proxy can't be reached right now:\n${tail(ready.output)}`);
     return pid;
   }
@@ -209,7 +203,7 @@ export function createRepoServers(machines: Machines, proxy?: ProxyAccess) {
   async function launch(machine: Machine, spec: RepoSpec, signal: AbortSignal | undefined): Promise<{ server: RepoServer; tools: McpTool[] }> {
     const tunnel = spec.proxy ? await openTunnel(machine) : undefined;
     // On lines of its own, so that a command with && or a comment in it stays whole.
-    const pid = await machine.spawn(`cd ~/server && {\n${spec.run}\n} 2>~/server.log`, environment(spec));
+    const pid = await machine.spawn(`cd ~/server && {\n${spec.run}\n} 2>~/server.log`, environment(spec, spec.proxy ? proxy : undefined));
     const transport = new ProcessTransport(machine, pid);
     try {
       const tools = await exchange(transport, spec.repo, { abortSignal: signal, timeoutMs: START_TIMEOUT_MS }, listTools, stopped);
@@ -232,7 +226,7 @@ export function createRepoServers(machines: Machines, proxy?: ProxyAccess) {
       for (const { what, command, timeoutMs } of steps) {
         // Without a terminal, git would otherwise wait for a password when there's no such repository.
         // Never through the proxy, which only lets a few sites through.
-        const env = { ...environment({ ...spec, proxy: false }), GIT_TERMINAL_PROMPT: "0", CI: "1" };
+        const env = { ...environment(spec, undefined), GIT_TERMINAL_PROMPT: "0", CI: "1" };
         const { exitCode, output } = await until(machine.run(command, { env, timeoutMs }), signal).catch((error: unknown) => {
           throw error instanceof McpError ? error : new McpError(`${what} ${spec.repo} didn't finish within ${timeoutMs / 1000} seconds.`);
         });
@@ -265,9 +259,14 @@ export function createRepoServers(machines: Machines, proxy?: ProxyAccess) {
       if (machine === null) throw new McpError(`${current.repo} can't be started right now.`);
       return { machine, server };
     });
+    // A server can repeat its environment, and the proxy's credentials aren't for the chat.
+    const hidden = server.proxy && proxy !== undefined ? [signGrant(proxy.secret, { server: server.repo, hosts: proxy.sites }).password] : [];
     try {
-      return await exchange(new ProcessTransport(machine, server.pid, server.session), server.repo, { abortSignal: signal, timeoutMs: CALL_TIMEOUT_MS },
+      const result = await exchange(new ProcessTransport(machine, server.pid, server.session), server.repo, { abortSignal: signal, timeoutMs: CALL_TIMEOUT_MS },
         (client, callSignal) => requestCall(client, callSignal, tool, input), stopped);
+      return { ...result, text: hideAll(result.text, hidden) };
+    } catch (error) {
+      throw error instanceof McpError ? new McpError(hideAll(error.message, hidden)) : error;
     } finally {
       await machine.sleepIn(IDLE_MS).catch(() => undefined);
     }
