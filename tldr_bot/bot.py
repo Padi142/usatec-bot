@@ -110,6 +110,9 @@ APPROVE_EMOJI = "👍"
 THINKING_STATUS = "💭 Thinking…"
 QUEUED_STATUS = "⏳ Finishing something else first…"
 DECLINE_EMOJI = "👎"
+# Replies to a confirmation request that mean the same as those reactions.
+APPROVE_WORDS = frozenset({"yes", "yep", "yeah", "sure", "ok", "okay", "ano", "jo", "jj", "jasně", "jasne", APPROVE_EMOJI})
+DECLINE_WORDS = frozenset({"no", "nope", "stop", "ne", "nn", DECLINE_EMOJI})
 
 SLEEP_REPLY_TEXT = "PADEJ SPAT"
 SLEEP_REPLY_START_HOUR = 2
@@ -687,10 +690,12 @@ class TldrBot:
             case GroupMessage() if (react_command := parse_react_command(command_text)) is not None:
                 log.info("/react from %s in group %s", event.sender_name, event.group_id)
                 self._spawn(self.run_react_command(event, react_command))
+            case GroupMessage() if self._decides_by_reply(event):
+                pass
             case GroupMessage() if (
-                self.agent is not None and self._mentions_bot(event) and parse_command(command_body) is None
+                self.agent is not None and self._is_for_bot(event) and parse_command(command_body) is None
             ):
-                log.info("Mentioned by %s in group %s", event.sender_name, event.group_id)
+                log.info("Addressed by %s in group %s", event.sender_name, event.group_id)
                 # Like a command, it isn't stored for /tldr. Its picture can still become a sticker.
                 if event.image:
                     self.store.add_image(event.group_id, event.sender_id, event.timestamp, event.image.id)
@@ -745,8 +750,11 @@ class TldrBot:
         sticker: Sticker | None = None,
         markdown: bool = False,
         edit_timestamp: int | None = None,
+        conversation: bool = False,
     ) -> int | None:
         """Reply to a group message, quoting it. markdown=True (for LLM output) shows its Markdown as Signal styles.
+
+        A reply to LLM output is meant for the bot. conversation=True says the same of other texts.
 
         edit_timestamp edits an earlier reply to the same message instead.
 
@@ -765,13 +773,17 @@ class TldrBot:
         )
         if timestamp is None:
             return None
-        self._remember_sent(to.group_id, timestamp, attachments or [])
+        self._remember_sent(to.group_id, timestamp, attachments or [], conversation=conversation or markdown)
         if sticker is not None:
             self.store.add_sticker_message(to.group_id, timestamp, sticker.pack_id, sticker.sticker_id)
         return timestamp
 
-    def _remember_sent(self, group_id: str, timestamp: int, attachments: list[tuple[str, bytes]]) -> None:
-        """Keep a sent message's id, and its first picture for /sticker."""
+    def _remember_sent(
+        self, group_id: str, timestamp: int, attachments: list[tuple[str, bytes]], *, conversation: bool,
+    ) -> None:
+        """Keep a sent message's id, and its first picture for /sticker. Replies to a conversation message are for the bot."""
+        if conversation:
+            self.store.add_conversation_message(group_id, timestamp)
         self._own_messages[(group_id, timestamp)] = None
         while len(self._own_messages) > MAX_OWN_MESSAGES:
             del self._own_messages[next(iter(self._own_messages))]
@@ -1420,6 +1432,29 @@ class TldrBot:
         """Whether someone else's message mentions the bot. Only mentions in the message itself count, not in its quote."""
         return any(self._is_bot(m.uuid, m.number) for m in msg.mentions) and not self._is_own_message(msg)
 
+    def _is_for_bot(self, msg: GroupMessage) -> bool:
+        """Whether a message mentions the bot, or replies with text or a picture to something it said.
+
+        Not a reply to its cats, stickers or embedded posts: people talk about those with each other.
+        """
+        return self._mentions_bot(msg) or (
+            msg.quote is not None
+            and bool(msg.body or msg.image)
+            and self.store.is_conversation_message(msg.group_id, msg.quote.timestamp)
+            and not self._is_own_message(msg)
+        )
+
+    def _decides_by_reply(self, msg: GroupMessage) -> bool:
+        """Take a plain yes or no in reply to a confirmation request like a 👍 or 👎. Returns whether it was one."""
+        target = (msg.group_id, msg.quote.timestamp) if msg.quote is not None else None
+        if target not in self._approvals or self._is_own_message(msg):
+            return False
+        word = (msg.body or "").strip(" \n.,!").casefold()
+        if word not in APPROVE_WORDS | DECLINE_WORDS:
+            return False
+        self._spawn(self._decide(self._approvals.pop(target), word in APPROVE_WORDS))
+        return True
+
     async def run_mention(self, msg: GroupMessage) -> None:
         try:
             await self._run_mention(msg)
@@ -1427,12 +1462,13 @@ class TldrBot:
             log.exception("Answering a mention failed")
 
     async def _run_mention(self, msg: GroupMessage) -> None:
-        """Answer a message that mentions the bot. The agent gets this message and the one it replies to, nothing else."""
+        """Answer a message that's for the bot. The agent gets this message and the one it replies to, nothing else."""
         # The bot's own name, whatever its profile says, so the model knows who's meant.
         mentions = [
             replace(m, uuid="", fallback=BOT_NAME) if self._is_bot(m.uuid, m.number) else m for m in msg.mentions
         ]
         question = render_mentions(msg.body or "", mentions, self.store.display_name).strip()
+        question = question or f"@{BOT_NAME}"  # a reply with just a picture
         if len(question) > ask.MAX_MENTION_CHARS:
             await self.reply(msg, f"That message is too long for me, the limit is {ask.MAX_MENTION_CHARS} characters.")
             return
@@ -1470,7 +1506,7 @@ class TldrBot:
         )
 
     async def _request_approval(self, msg: GroupMessage, approval_id: str, action: str) -> None:
-        if not await self._ask_group(msg.group_id, approval_id, action, lambda text: self.reply(msg, text)):
+        if not await self._ask_group(msg.group_id, approval_id, action, lambda text: self.reply(msg, text, conversation=True)):
             await self._decide(approval_id, False)  # nobody can react to it
 
     async def _ask_group(
@@ -1541,7 +1577,7 @@ class TldrBot:
         )
         # Signal took it, or this would have raised. So it counts as posted even without a timestamp.
         if timestamp is not None:
-            self._remember_sent(group_id, timestamp, images)
+            self._remember_sent(group_id, timestamp, images, conversation=True)
         return True
 
     def _handle_reaction(self, reaction: GroupReaction) -> None:
@@ -1693,7 +1729,7 @@ class TldrBot:
     async def _send_notices(self, msg: GroupMessage, notices: tuple[str, ...]) -> None:
         """Post the agent's notices in a message of their own, without Markdown, which would eat characters of a sign-in link."""
         if notices:
-            await self.reply(msg, "\n\n".join(notices))
+            await self.reply(msg, "\n\n".join(notices), conversation=True)
 
     async def _answer_prompt(self, msg: GroupMessage, prompt: str, model: str) -> None:
         await self.signal.set_typing(msg.group_id, True)

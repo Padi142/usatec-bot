@@ -19,7 +19,7 @@ from tldr_bot.ask import (
 )
 from tldr_bot.llm import STATUS_URL, LLMClient, LLMError, ModelInfo, ReplyContext, redact
 from tldr_bot.sticker_pack import account_uuid
-from tldr_bot.store import ChatMessage
+from tldr_bot.store import ChatMessage, MessageStore
 
 PY = Source("Python", "https://www.python.org/downloads/")
 
@@ -670,3 +670,57 @@ async def test_a_waiting_mention_says_so():
     assert [text for _, text, _ in bot.signal.sent] == ["💭 Thinking…", "⏳ Finishing something else first…"]
     bot.agent.gate.set()
     await finish_tasks(bot)
+
+
+# --- replies to the bot ---------------------------------------------------------
+
+def bot_quote(text, ts):
+    return quote(text, ts, uuid="uuid-bot")
+
+
+async def test_a_reply_to_an_answer_needs_no_mention():
+    bot = mention_bot()
+    await ask_by_mention(bot)
+    # Whichever version of the edited message Signal quotes.
+    for ts, version in ((2, 10_001), (3, 10_002)):
+        await send_reply(bot, "and 3.16?", ts, bot_quote("Python 3.15 is out.", version))
+    assert [q for q, _ in bot.agent.questions] == ["@Ušatec cheese?", "and 3.16?", "and 3.16?"]
+    assert bot.agent.contexts[-1] == ReplyContext("Python 3.15 is out.", "Python 3.15 is out.")
+    assert bot.store.last_before(GROUP, 99, 10) == []
+
+
+async def test_replies_that_arent_for_the_bot():
+    bot = mention_bot()
+    await send_command(bot, "/macka", 1)
+    await send_reply(bot, "what a cat", 2, bot_quote("", 10_001))
+    await ask_by_mention(bot)
+    answer = 10_000 + len(bot.signal.sent)
+    asked = len(bot.agent.questions)
+    await send_reply(bot, "nice", 3, quote("a message by Bob", 5))
+    # A command, a sticker, and the bot's own message on a linked device.
+    await send_reply(bot, "/kachna", 4, bot_quote("Python", answer))
+    bot.handle(envelope(group_data(None, ts=6, quote=bot_quote("Python", answer), sticker={"packId": "ab", "stickerId": 1})))
+    bot.handle(envelope(group_data("hi", ts=7, quote=bot_quote("Python", answer)), uuid="+420999"))
+    await finish_tasks(bot)
+    assert len(bot.agent.questions) == asked
+
+
+async def test_the_bot_still_knows_its_messages_after_a_restart(tmp_path):
+    before = MessageStore(str(tmp_path / "db"), 10)
+    before.add_conversation_message(GROUP, 5)
+    before.close()
+    bot = mention_bot()
+    bot.store = MessageStore(str(tmp_path / "db"), 10)
+    await send_reply(bot, "go on", 6, bot_quote("Once upon a time", 5))
+    assert [q for q, _ in bot.agent.questions] == ["go on"]
+
+
+@pytest.mark.parametrize("text, approved", [("Yes!", True), ("jo", True), ("ne.", False)])
+async def test_a_plain_reply_decides_what_the_agent_may_do(text, approved):
+    bot = mention_bot(action="Buy cheese")
+    bot.handle(envelope(group_data("\ufffc buy cheese", ts=1, mentions=[bot_mention()])))
+    await asyncio.sleep(0.01)
+    request = 10_000 + len(bot.signal.sent)
+    await send_reply(bot, text, 2, bot_quote("Should I do this?", request))
+    assert bot.agent.decisions == [("approval-1", approved)]
+    assert len(bot.agent.questions) == 1

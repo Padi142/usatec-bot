@@ -73,7 +73,9 @@ It can look things up, use websites, run code, remember things and use the MCP s
 connected. Mentions are answered one at a time, with up to 5 waiting, and an answer has 10 minutes.
 A message can have up to 4000 characters.
 
-**It only sees messages that mention it**, and the message they reply to. Like commands, those aren't
+**It only sees messages that mention it or reply to it**, and the message they reply to. To go on talking,
+just reply to what it wrote, no mention needed. That works for its answers, summaries, reminders and job results, but not for cats,
+stickers and embedded posts, since people talk about those with each other. Like commands, these messages aren't
 stored for `/tldr`. The agent never gets the rest of the chat, and has no way to ask for it.
 
 It replies at once and keeps editing that message to say what it's doing, like "🔎 Searching for…" or
@@ -94,7 +96,7 @@ container (see [`agent/`](agent/)).
 **Confirming.** The bot gets on with things by itself, and everyone in the group has the same rights.
 It only stops before something that's hard to take back: buying, booking, sending, deleting, or
 submitting personal data on a website, and MCP tools that delete, send or pay. Then it posts what it's
-about to do, and anyone can react with 👍 or 👎 within 3 minutes. The first reaction counts, and
+about to do, and anyone can react with 👍 or 👎, or reply "yes" or "no", within 3 minutes. The first reaction counts, and
 without one nothing happens. It goes by what buttons and tools are called and by what MCP servers
 say about their tools, so an unusual name can slip through.
 
@@ -137,7 +139,7 @@ server to connect it for the whole group. Everyone then uses it with the account
 it, and sees the results, so only connect accounts you want to share.
 
 - If the server needs a sign-in, the bot replies with a link. Afterwards the browser shows a page that
-  doesn't load: copy its address and send it with a mention. The link works once, for 30 minutes.
+  doesn't load: copy its address and send it as a reply to the bot. The link works once, for 30 minutes.
 - If it needs an API token instead, send it together with the link. The model and the group see the
   token, but it isn't saved with the conversation. Delete your message afterwards if you like.
 - Links have to lead to a public address.

@@ -58,7 +58,7 @@ describe("splitSources", () => {
   });
 
   it("drops URLs no tool returned", () => {
-    expect(splitSources("A\n**Sources:** https://evil.example/", log).sources).toEqual(log.fetched);
+    expect(splitSources("A\n**Sources:** https://evil.example/", log).sources).toEqual([]);
   });
 
   it("removes links to pages no tool returned anywhere in the answer", () => {
@@ -78,8 +78,10 @@ describe("splitSources", () => {
     );
   });
 
-  it("falls back to the fetched pages", () => {
-    expect(splitSources("Just an answer.", log)).toEqual({ answer: "Just an answer.", sources: log.fetched });
+  it("shows no sources that the model didn't cite, or that the answer links to", () => {
+    expect(splitSources("Just an answer.", log)).toEqual({ answer: "Just an answer.", sources: [] });
+    const text = "Here: https://www.python.org/downloads/\nSources: https://www.python.org/downloads/ https://en.wikipedia.org/wiki/Python";
+    expect(splitSources(text, log).sources.map((s) => s.title)).toEqual(["Wiki"]);
   });
 });
 

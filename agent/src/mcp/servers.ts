@@ -253,7 +253,7 @@ export function createMcpServers(store: Store, { fetch = publicFetch(), repos }:
         if (result.signInAt !== undefined) {
           run.notices.push(
             `🔑 ${result.name}: sign in at ${result.signInAt.href}\n` +
-              "Your browser then shows a page that doesn't load. Copy its address and send it here with a mention. " +
+              "Your browser then shows a page that doesn't load. Copy its address and send it as a reply to me. " +
               `The link works for ${SIGN_IN_EXPIRY_MS / 60_000} minutes. Whoever signs in shares that account with the group.`,
           );
           return { connected: false, server: result.name, note: "The sign-in link and what to do with it are added to your reply. Just say that a sign-in is needed." };

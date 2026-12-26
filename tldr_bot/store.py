@@ -44,6 +44,12 @@ CREATE TABLE IF NOT EXISTS sticker_messages (
     sticker_id INTEGER NOT NULL,  -- stickers.id
     PRIMARY KEY (group_id, timestamp)
 );
+-- Messages the bot wrote as part of a conversation, every edited version too. A reply to one is for the bot.
+CREATE TABLE IF NOT EXISTS conversation_messages (
+    group_id  TEXT    NOT NULL,
+    timestamp INTEGER NOT NULL,
+    PRIMARY KEY (group_id, timestamp)
+);
 """
 
 # Pruning on every insert is wasteful; do it every N inserts instead.
@@ -242,6 +248,17 @@ class MessageStore:
         ).fetchone()
         return row[0] if row else None
 
+    def add_conversation_message(self, group_id: str, timestamp: int) -> None:
+        with self._db:
+            self._db.execute(
+                "INSERT OR IGNORE INTO conversation_messages (group_id, timestamp) VALUES (?, ?)", (group_id, timestamp),
+            )
+
+    def is_conversation_message(self, group_id: str, timestamp: int) -> bool:
+        return self._db.execute(
+            "SELECT 1 FROM conversation_messages WHERE group_id = ? AND timestamp = ?", (group_id, timestamp),
+        ).fetchone() is not None
+
     def last_before(
         self, group_id: str, before_timestamp: int, limit: int, after_timestamp: int | None = None
     ) -> list[ChatMessage]:
@@ -298,7 +315,7 @@ class MessageStore:
     def prune(self) -> None:
         """Keep only the newest `history_limit` messages, and as many images and stickers, per group."""
         with self._db:
-            for table in ("messages", "images", "sticker_messages"):
+            for table in ("messages", "images", "sticker_messages", "conversation_messages"):
                 self._db.execute(
                     f"""
                     DELETE FROM {table} WHERE rowid IN (
