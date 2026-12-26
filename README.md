@@ -21,7 +21,7 @@ It also understands:
 All forms summarize at most `TLDR_MAX_COUNT` (500) messages — when there are
 more, only the newest ones are used.
 
-`/model` shows the current LLM model and the available ones with their live status.
+`/model` (or `/models`) shows the current LLM model and the available ones with their live status.
 `/model <slug>` changes the model for everything the bot says, `/tldr` included, for everyone, and survives restarts; `/model default`
 goes back to `ASK_MODEL` for answers and `LLM_MODEL` for summaries. If the chosen model is down or can't use tools, the
 bot answers with `ASK_MODEL` and says so.

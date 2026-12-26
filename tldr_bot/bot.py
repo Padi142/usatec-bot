@@ -105,6 +105,9 @@ MACKA_GEN_RE = re.compile(r"^\s*/mackagen(?:\s+(.*?))?\s*$", re.IGNORECASE | re.
 LOCAL_TZ = ZoneInfo("Europe/Prague")
 
 BOT_NAME = "Ušatec"
+# The bot's name typed as plain text at the start of a message. Signal doesn't let people mention
+# themselves, so on a linked personal account this is the owner's only way to address it.
+TYPED_NAME_RE = re.compile(r"^\s*@[uú][sš]atec\b", re.IGNORECASE)
 # Reactions that confirm or refuse what the agent wants to do, in any skin tone.
 APPROVE_EMOJI = "👍"
 # A reply to the bot that starts with this word is for the others.
@@ -324,12 +327,12 @@ class ModelCommand:
 
 
 def parse_model_command(text: str) -> ModelCommand | None:
-    """Parse "/model [slug]". Returns None for other commands.
+    """Parse "/model [slug]", or its alias /models. Returns None for other commands.
 
     Anything but a single argument shows the list, which also explains the usage.
     """
     words = text.split()
-    if not words or words[0].lower() != "/model":
+    if not words or words[0].lower() not in ("/model", "/models"):
         return None
     return ModelCommand(slug=words[1] if len(words) == 2 else None)
 
@@ -1389,7 +1392,13 @@ class TldrBot:
         return number == self.cfg.signal_number or (self.own_uuid is not None and uuid == self.own_uuid)
 
     def _mentions_bot(self, msg: GroupMessage) -> bool:
-        """Whether someone else's message mentions the bot. Only mentions in the message itself count, not in its quote."""
+        """Whether a message addresses the bot: by a typed @Ušatec at its start, or by someone else's mention.
+
+        Only the message itself counts, not its quote. A typed name works for the account's owner too,
+        but not in messages the bot sent.
+        """
+        if TYPED_NAME_RE.match(msg.body or "") and (msg.group_id, msg.timestamp) not in self._own_messages:
+            return True
         return any(self._is_bot(m.uuid, m.number) for m in msg.mentions) and not self._is_own_message(msg)
 
     def _is_for_bot(self, msg: GroupMessage) -> bool:

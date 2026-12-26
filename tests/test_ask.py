@@ -455,6 +455,20 @@ async def test_messages_that_dont_mention_the_bot_never_reach_the_agent():
     assert bot.agent.questions == []
 
 
+async def test_a_typed_name_works_even_for_the_accounts_owner():
+    bot = mention_bot()
+    owner = {"uuid": "+420999", "sync": True}
+    bot.handle(envelope(group_data("@usatec what's new?", ts=1), **owner))
+    bot.handle(envelope(group_data("@Ušatec hi", ts=2)))
+    bot.handle(envelope(group_data("ask @usatec about it", ts=3), **owner))
+    bot.handle(envelope(group_data("@usatecek hi", ts=4), **owner))
+    # A message the bot sent itself never triggers it.
+    bot._own_messages[(GROUP, 5)] = None
+    bot.handle(envelope(group_data("@usatec loop", ts=5), **owner))
+    await finish_tasks(bot)
+    assert [q for q, _ in bot.agent.questions] == ["@usatec what's new?", "@Ušatec hi"]
+
+
 async def test_a_mention_by_number_works_without_the_own_uuid():
     bot = ask_bot()
     bot.handle(envelope(group_data("\ufffc hi", ts=1, mentions=[{**bot_mention(), "number": "+420999"}])))

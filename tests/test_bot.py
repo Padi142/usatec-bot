@@ -225,6 +225,8 @@ def test_format_since():
     ("/model", ModelCommand()),
     ("/MODEL glm", ModelCommand(slug="glm")),
     ("/model a b", ModelCommand()),
+    ("/models", ModelCommand()),
+    ("/models glm", ModelCommand(slug="glm")),
     ("/modelx", None),
 ])
 def test_parse_model_command(text, expected):
