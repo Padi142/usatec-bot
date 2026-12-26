@@ -34,6 +34,11 @@ export const ActRequest = z.object({
   background: z.boolean().optional(),
   /** The token of the confirmation people gave. The action only runs if it would still do the same. */
   approved: z.string().optional(),
+  /**
+   * Credentials for the home proxy, signed by the agent and short-lived. A session that starts with them goes out
+   * through a home connection, for sites that block data centers. They're useless without the tunnel next to the browser.
+   */
+  home: z.object({ username: z.string().max(4_000), password: z.string().max(200) }).optional(),
 });
 export type ActRequest = z.infer<typeof ActRequest>;
 

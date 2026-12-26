@@ -160,10 +160,16 @@ it, and sees the results, so only connect accounts you want to share.
   survives sleeping. After 30 days without use it's installed again when someone needs it. There can be 10 of them.
   Sites that block data centers, like Alza, block these servers too, unless they use the proxy.
 - **The proxy** is optional and off for every server until someone asks: "turn on the proxy for alza". Then that server's web
-  traffic goes through a home connection, and "turn it off" ends that. Only servers from GitHub can use it. It needs a proxy
-  behind [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/) for TCP and a service token: `PROXY_HOST`,
-  `PROXY_TOKEN_ID` and `PROXY_TOKEN_SECRET`. The token ends up in the sandbox next to the server's code, so the proxy itself has to limit
-  which sites it lets through.
+  traffic goes through the home connection (below), and "turn it off" ends that. Only servers from GitHub can use it, and
+  they only reach the sites in `PROXY_SITES` through it, because they run other people's code.
+- **The home connection** is a proxy on a home internet connection in Czechia, for sites that block or challenge data centers,
+  such as flight searches and Alza. Besides MCP servers, the browser and `run_code` can use it: the agent decides per page or
+  run, when a site blocks it. They reach any public site through it, with credentials that run out after 9 hours.
+  It's [michal-bot](https://github.com/Padi142/michal-bot)'s home proxy (`docker/home-egress` there), behind
+  [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/) for TCP. It takes `PROXY_HOST`, `PROXY_TOKEN_ID` and
+  `PROXY_TOKEN_SECRET` for Access, `PROXY_SECRET`, which signs the credentials and is the proxy's `HOME_EGRESS_SECRET`, and
+  `COMPOSE_PROFILES=home` for the browser's tunnel. Everyone in the group can then browse from that connection, so only set it up
+  for groups you trust.
 - Ask the bot to disconnect a server to delete its credentials. They're stored unencrypted in the
   `agent-data` volume, so keep its backups private.
 

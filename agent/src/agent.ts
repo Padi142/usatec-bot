@@ -13,6 +13,7 @@ import { describeFacts, memoryTools } from "./memory.js";
 import { hideAll, hideKeys, redact } from "./redact.js";
 import type { Run } from "./run.js";
 import { createRuns } from "./runs.js";
+import { ANY_SITE, signGrant, type HomeProxy } from "./home.js";
 import { runCodeTool, SandboxSession, type Runner } from "./sandbox.js";
 import { describeTool, WAITING_STATUS } from "./status.js";
 import type { Store } from "./store.js";
@@ -111,6 +112,9 @@ export class AskError extends Error {
   }
 }
 
+/** Longer than any question, which ends within 8 hours. Later, the home proxy turns the credentials down. */
+const HOME_GRANT_MS = 9 * 3_600_000;
+
 export type AgentConfig = {
   baseURL: string;
   apiKey: string;
@@ -126,6 +130,8 @@ export type AgentConfig = {
   tasks?: Tasks;
   /** Where the browser container listens. Without it, the agent has no browser. */
   browserURL: string | undefined;
+  /** The optional home connection, for sites that block data centers. */
+  home?: HomeProxy | undefined;
   /** Replaces MAX_STEPS in tests. */
   maxSteps?: number;
   /** Where fetch may connect. Tests loosen it to reach a local server; by default only public addresses. */
@@ -276,7 +282,10 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
       },
     };
     const sandbox = config.startSandbox && new SandboxSession(config.startSandbox);
-    const browser = browserURL === undefined ? undefined : new BrowserSession(browserURL, run, background);
+    const { home } = config;
+    // The browser's credentials cover any site, but run out after any question would have ended.
+    const signHome = home && (() => signGrant(home.secret, { server: "browser", hosts: [ANY_SITE], expires: Date.now() + HOME_GRANT_MS }));
+    const browser = browserURL === undefined ? undefined : new BrowserSession(browserURL, run, background, signHome);
     const taskTools = background || group === undefined ? undefined : tasks?.tools({ group, sender });
     const tools = {
       fetch: fetchTool(log, config.fetchPolicy, () => store.keys()),
@@ -285,7 +294,7 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
       ...memoryTools(store, run),
       ...mcp.tools(run),
       ...(config.exaApiKey !== undefined ? { web_search: webSearchTool(config.exaApiKey, log) } : {}),
-      ...(sandbox ? { run_code: runCodeTool(sandbox) } : {}),
+      ...(sandbox ? { run_code: runCodeTool(sandbox, home !== undefined) } : {}),
       ...(browser ? browserTools(browser) : {}),
       ...taskTools,
     };

@@ -114,7 +114,7 @@ describe("MCP servers from GitHub", () => {
   afterEach(() => Promise.all([...machines.machines.keys()].map((id) => machines.remove(id))));
 
   /** The tools for one message. Everything but the store and the machines is new, like after a restart. */
-  const proxy = { host: "egress.test", tokenId: "id", tokenSecret: "secret" };
+  const proxy = { host: "egress.test", tokenId: "id", tokenSecret: "secret", secret: "signing-secret", sites: ["alza.cz"] };
   function message(words: string) {
     const run: Run = {
       sender: "Bob", words, log: new SourceLog(), notices: [], images: [], confirmed: [], secrets: [],
@@ -157,15 +157,18 @@ describe("MCP servers from GitHub", () => {
     expect(await on.setProxy(true)).toEqual({ server: "cheese-mcp", proxy: true });
     expect(on.run.notices).toEqual(["🏠 cheese-mcp now goes through the home proxy"]);
     expect(machines.commands).toContainEqual(expect.stringMatching(/cloudflared access tcp --hostname egress\.test .* id$/));
-    expect(await message("").call("count")).toEqual({ result: "call 1 for Bob with http://127.0.0.1:1080" });
+    // Credentials that only cover PROXY_SITES, signed for this server, and hidden from the chat.
+    const proxied = String(((await message("").call("count")) as { result?: unknown }).result);
+    expect(proxied).toMatch(/^call 1 for Bob with http:\/\/[\w-]+:\[key\]@127\.0\.0\.1:1080$/);
+    expect(JSON.parse(Buffer.from(proxied.match(/http:\/\/([\w-]+):/)![1]!, "base64url").toString())).toEqual({ server: "Bob/cheese-mcp", hosts: ["alza.cz"] });
     expect(message("").describe()).toContain("cheese-mcp (through the proxy)");
     // A new version keeps it.
     await message(LINK).install({ env: undefined });
-    expect(await message("").call("count")).toEqual({ result: "call 1 for Bob with http://127.0.0.1:1080" });
+    expect(await message("").call("count")).toEqual({ result: expect.stringContaining(":[key]@127.0.0.1:1080") });
     // Both the server and its tunnel are gone after a crash, and both come back.
     const [id = ""] = machines.machines.keys();
     await machines.crash(id);
-    expect(await message("").call("count")).toEqual({ result: "call 1 for Bob with http://127.0.0.1:1080" });
+    expect(await message("").call("count")).toEqual({ result: expect.stringContaining(":[key]@127.0.0.1:1080") });
     expect(machines.machines.get(id)?.processes.size).toBe(2);
     await message("").setProxy(false);
     expect(await message("").call("count")).toEqual({ result: "call 1 for Bob with undefined" });

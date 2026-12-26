@@ -14,9 +14,19 @@ const MAX_HANDSHAKE_BYTES = 1_024;
 const isOwnAddress = (address: string) =>
   Object.values(networkInterfaces()).some((entries) => entries?.some((entry) => entry.address === address));
 
+/** The home proxy, reached through a tunnel, with credentials the agent signed. See src/home.ts. */
+export interface Upstream {
+  /** Where the tunnel listens, as host:port. */
+  address: string;
+  username: string;
+  password: string;
+}
+
 export interface EgressOptions {
   /** Total for one proxy, in both directions. */
   maxBytes: number;
+  /** Sends every connection through the home proxy, which resolves names and checks addresses itself. */
+  upstream?: Upstream;
   /** Both are only replaced in tests. */
   resolve?: (host: string) => Promise<string[]>;
   dial?: (address: string, port: number) => Socket;
@@ -63,6 +73,7 @@ function parseRequest(data: Buffer): { host: string; port: number; length: numbe
  */
 export async function createEgressProxy({
   maxBytes,
+  upstream: home,
   resolve = resolveAll,
   dial = (address, port) => connect({ host: address, port }),
 }: EgressOptions) {
@@ -117,14 +128,62 @@ export async function createEgressProxy({
     return undefined;
   }
 
-  async function open(client: Socket, host: string, port: number, early: Buffer) {
-    const addresses = await findPublicAddresses(host, port).catch(() => undefined);
-    if (addresses?.length === 0) {
-      refusals++;
-      client.end(reply(REPLY.notAllowed));
-      return;
+  /**
+   * Asks the home proxy for a tunnel to host:port. Names go there as they are: it resolves them from the home
+   * connection and refuses private addresses, bare IPs and sites its credentials don't cover.
+   */
+  async function dialHome({ address, username, password }: Upstream, host: string, port: number): Promise<{ socket?: Socket; refused: boolean; rest: Buffer }> {
+    const colon = address.lastIndexOf(":");
+    const socket = await dialFirst([address.slice(0, colon)], Number(address.slice(colon + 1)));
+    if (!socket) return { refused: false, rest: Buffer.alloc(0) };
+    const target = isIP(host) === 6 ? `[${host}]:${port}` : `${host}:${port}`;
+    const auth = Buffer.from(`${username}:${password}`).toString("base64");
+    socket.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\nProxy-Authorization: Basic ${auth}\r\n\r\n`);
+    const answer = await new Promise<Buffer | undefined>((done) => {
+      let received = Buffer.alloc(0);
+      const timer = setTimeout(() => finish(undefined), HANDSHAKE_TIMEOUT_MS);
+      const onData = (chunk: Buffer) => {
+        received = Buffer.concat([received, chunk]);
+        if (received.includes("\r\n\r\n") || received.length > MAX_HANDSHAKE_BYTES * 8) finish(received);
+      };
+      const finish = (result: Buffer | undefined) => {
+        clearTimeout(timer);
+        socket.off("data", onData);
+        done(result);
+      };
+      socket.on("data", onData);
+      socket.once("close", () => finish(undefined));
+    });
+    const end = answer?.indexOf("\r\n\r\n") ?? -1;
+    const status = answer?.subarray(0, answer.indexOf("\r\n")).toString("latin1").match(/^HTTP\/1\.[01] (\d{3})/)?.[1];
+    if (answer === undefined || end === -1 || status !== "200") {
+      socket.destroy();
+      return { refused: status === "403" || status === "407", rest: Buffer.alloc(0) };
     }
-    const upstream = addresses && await dialFirst(addresses, port);
+    return { socket, refused: false, rest: answer.subarray(end + 4) };
+  }
+
+  async function open(client: Socket, host: string, port: number, early: Buffer) {
+    let upstream: Socket | undefined;
+    let rest: Buffer = Buffer.alloc(0);
+    if (home !== undefined) {
+      const dialed = ALLOWED_PORTS.has(port) ? await dialHome(home, host, port) : { refused: true, rest };
+      if (dialed.refused) {
+        refusals++;
+        client.end(reply(REPLY.notAllowed));
+        return;
+      }
+      upstream = dialed.socket;
+      rest = dialed.rest;
+    } else {
+      const addresses = await findPublicAddresses(host, port).catch(() => undefined);
+      if (addresses?.length === 0) {
+        refusals++;
+        client.end(reply(REPLY.notAllowed));
+        return;
+      }
+      upstream = addresses && await dialFirst(addresses, port);
+    }
     if (!upstream) {
       client.end(reply(REPLY.unreachable));
       return;
@@ -138,6 +197,7 @@ export async function createEgressProxy({
     client.on("data", count);
     upstream.on("data", count);
     client.write(reply(REPLY.ok));
+    if (rest.length > 0) client.write(rest);
     upstream.write(early);
     client.pipe(upstream);
     upstream.pipe(client);

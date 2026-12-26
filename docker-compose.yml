@@ -74,10 +74,12 @@ services:
       - EXA_API_KEY=${EXA_API_KEY:-}
       - E2B_API_KEY=${E2B_API_KEY:-}
       - DB_PATH=/data/agent.db
-      # Optional proxy for MCP servers from GitHub, see "MCP servers" in the README.
+      # Optional home connection for the browser, code and MCP servers from GitHub, see "The home connection" in the README.
       - PROXY_HOST=${PROXY_HOST:-}
       - PROXY_TOKEN_ID=${PROXY_TOKEN_ID:-}
       - PROXY_TOKEN_SECRET=${PROXY_TOKEN_SECRET:-}
+      - PROXY_SECRET=${PROXY_SECRET:-}
+      - PROXY_SITES=${PROXY_SITES:-}
       # Set it to nothing to turn the browser off.
       - BROWSER_URL=${BROWSER_URL-http://browser:8788}
     volumes:
@@ -105,6 +107,9 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    environment:
+      # The home connection's tunnel, which only starts with COMPOSE_PROFILES=home. Credentials come from the agent per session.
+      - PROXY_TUNNEL=${PROXY_TUNNEL-proxy-tunnel:1080}
     # Four browsers at 200 to 400 MB each, with room for heavy pages. Only used while pages are open.
     mem_limit: 2560m
     healthcheck:
@@ -114,6 +119,19 @@ services:
       start_period: 30s
       retries: 3
     # No published ports: only the agent calls it, over the compose network.
+    restart: unless-stopped
+
+  # The browser's way to the home connection: a TCP tunnel through Cloudflare Access. It holds the Access token, but
+  # the home proxy also wants credentials that only the agent can sign, so the browser can't use it on its own.
+  proxy-tunnel:
+    profiles: [home]
+    image: cloudflare/cloudflared:latest
+    command: ["access", "tcp", "--hostname", "${PROXY_HOST:-}", "--url", "0.0.0.0:1080"]
+    environment:
+      - TUNNEL_SERVICE_TOKEN_ID=${PROXY_TOKEN_ID:-}
+      - TUNNEL_SERVICE_TOKEN_SECRET=${PROXY_TOKEN_SECRET:-}
+    mem_limit: 128m
+    # No published ports: only the browser connects, over the compose network.
     restart: unless-stopped
 
   discord-bot:
