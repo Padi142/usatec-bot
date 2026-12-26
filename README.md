@@ -140,8 +140,14 @@ it, and sees the results, so only connect accounts you want to share.
   doesn't load: copy its address and send it with a mention. The link works once, for 30 minutes.
 - If it needs an API token instead, send it together with the link. The model and the group see the
   token, but it isn't saved with the conversation. Delete your message afterwards if you like.
-- Links have to lead to a public address. Servers that run on a computer, for example with `npx`,
-  aren't supported.
+- Links have to lead to a public address.
+- **Servers that aren't hosted** work too, from their GitHub repository: `@Ušatec add
+  https://github.com/owner/some-mcp`. The bot works out from the docs how to install and start one, and runs it in
+  an E2B sandbox of its own, so this needs `E2B_API_KEY`. Keys it needs can come with the message. Installing takes
+  from a few seconds to some minutes, and later calls about a second. The sandbox sleeps after 2 minutes without use
+  and costs $0.11 per hour while awake, or $0.33 for a server that needs more memory. What the server keeps in memory
+  survives sleeping. After 30 days without use it's installed again when someone needs it. There can be 10 of them.
+  Sites that block data centers, like Alza, block these servers too.
 - Ask the bot to disconnect a server to delete its credentials. They're stored unencrypted in the
   `agent-data` volume, so keep its backups private.
 
@@ -151,7 +157,7 @@ with how long each took, how many tokens it used, and any tool errors. The detai
 tools were given and which sites were visited.
 
 **What goes where.** The message, its sender's name, the bot's memory, reminders and jobs, and what its tools return go to
-e-INFRA, search terms to Exa and code to E2B. The agent's container has only those three keys and the
+e-INFRA, search terms to Exa, and code and MCP servers from GitHub to E2B. The agent's container has only those three keys and the
 MCP credentials, and isn't published on any port. Web pages are untrusted, and the model is told so,
 but one that tricks it could still get it to send something from the conversation elsewhere. That's
 why the agent never gets the group's other messages.

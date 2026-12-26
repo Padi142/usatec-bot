@@ -24,6 +24,8 @@ import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { AskError, AskRequest, createAsk, type Ask, type Capabilities } from "./agent.js";
 import { createApprovals, type Approvals } from "./approvals.js";
+import { e2bMachines } from "./mcp/machines.js";
+import { createRepoServers } from "./mcp/repos.js";
 import { createMcpServers } from "./mcp/servers.js";
 import { redact } from "./redact.js";
 import { startE2bSandbox } from "./sandbox.js";
@@ -153,7 +155,9 @@ function main(): void {
     exaApiKey,
     startSandbox: e2bApiKey === undefined ? undefined : startE2bSandbox(e2bApiKey),
     store,
-    mcp: createMcpServers(store),
+    mcp: createMcpServers(store, {
+      repos: e2bApiKey === undefined ? undefined : createRepoServers(e2bMachines(e2bApiKey)),
+    }),
     tasks,
     browserURL,
   });

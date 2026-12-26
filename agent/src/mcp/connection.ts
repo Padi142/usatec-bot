@@ -7,6 +7,7 @@ import {
   type CallToolResult,
   type FetchLike,
   type Tool,
+  type Transport,
 } from "@modelcontextprotocol/client";
 
 const SET_UP_TIMEOUT_MS = 15_000;
@@ -44,7 +45,7 @@ class NotAnMcpServer extends McpError {
   constructor(host: string) {
     super(
       `No MCP server answers at this link on ${host}. It is probably a web page, a code repository or a package. `
-      + `Only hosted ("remote") MCP servers can be connected, not ones that are installed and run on a computer. `
+      + `Only hosted ("remote") MCP servers can be connected this way. For a GitHub repository, use mcp_install if you have it. `
       + `Look in the project's documentation for the address of a hosted version, which often ends in /mcp or /sse. `
       + `If there is none, say so.`,
       true,
@@ -97,11 +98,6 @@ interface ConnectionOptions {
   abortSignal?: AbortSignal | undefined;
 }
 
-interface CallOptions extends ConnectionOptions {
-  /** In characters. Longer results are cut off. */
-  maxLength?: number;
-}
-
 /** Connects, does one thing and disconnects. Only throws errors that are safe to show. */
 async function withClient<T>(
   endpoint: Endpoint,
@@ -133,10 +129,28 @@ async function withClient<T>(
     },
   };
   const transport = isHttp ? new StreamableHTTPClientTransport(url, options) : new SSEClientTransport(url, options);
+  try {
+    return await exchange(transport, url.host, { abortSignal, timeoutMs, isHttp }, use, () => answer && describeAnswer(url.host, answer, url));
+  } finally {
+    // Nobody needs to wait for the goodbye.
+    if (transport instanceof StreamableHTTPClientTransport) void transport.terminateSession().catch(() => {});
+  }
+}
+
+/** Connects a client over a transport, does one thing and disconnects. Only throws errors that are safe to show. */
+export async function exchange<T>(
+  transport: Transport,
+  host: string,
+  { abortSignal, timeoutMs, isHttp = false }: { abortSignal?: AbortSignal | undefined; timeoutMs: number; isHttp?: boolean },
+  use: (client: Client, signal: AbortSignal) => Promise<T>,
+  explainFailure: () => McpError | undefined = () => undefined,
+): Promise<T> {
+  const deadline = AbortSignal.timeout(timeoutMs);
+  const signal = abortSignal ? AbortSignal.any([abortSignal, deadline]) : deadline;
   const client = new Client({ name: "usatec-bot", version: "1.0.0" }, {
     // The default logs to the console, including texts from the server.
     logger: {},
-    // Finds out whether the server speaks the stateless protocol from 2026. SSE servers never do.
+    // Finds out whether the server speaks the stateless protocol from 2026. SSE servers and processes never do.
     versionNegotiation: { mode: isHttp ? "auto" : "legacy" },
   });
 
@@ -155,20 +169,20 @@ async function withClient<T>(
       throw new McpError("Stopped before the server answered.");
     }
     if (deadline.aborted) {
-      throw new McpError(`${url.host} didn't answer within ${timeoutMs / 1_000} seconds.`);
+      throw new McpError(`${host} didn't answer within ${timeoutMs / 1_000} seconds.`);
     }
     if (error instanceof ProtocolError) {
-      throw new McpError(`${url.host} reported an error: ${error.message.slice(0, MAX_ERROR_LENGTH)}`);
+      throw new McpError(`${host} reported an error: ${error.message.slice(0, MAX_ERROR_LENGTH)}`);
     }
-    throw answer
-      ? describeAnswer(url.host, answer, url)
-      : new McpError(`Could not connect to ${url.host}. Check the address, or try again later.`);
+    throw explainFailure() ?? new McpError(`Could not connect to ${host}. Check the address, or try again later.`);
   } finally {
-    // Nobody needs to wait for the goodbye.
-    const ended = transport instanceof StreamableHTTPClientTransport ? transport.terminateSession() : Promise.resolve();
-    void ended.catch(() => {}).then(() => client.close()).catch(() => {});
+    void client.close().catch(() => {});
   }
 }
+
+export const listTools = async (client: Client, signal: AbortSignal): Promise<McpTool[]> =>
+  (await client.listTools(undefined, { signal })).tools.map(({ name, title, description, inputSchema, annotations }) =>
+    ({ name, title, description, inputSchema, annotations }));
 
 /** Finds the server behind a link and reads its tools. */
 export async function findServer(
@@ -186,16 +200,11 @@ export async function findServer(
   let failure: McpError = new NotAnMcpServer(link.host);
   for (const endpoint of endpoints) {
     try {
-      const { tools } = await withClient(endpoint, access, { ...options, timeoutMs: SET_UP_TIMEOUT_MS },
-        (client, signal) => client.listTools(undefined, { signal }));
+      const tools = await withClient(endpoint, access, { ...options, timeoutMs: SET_UP_TIMEOUT_MS }, listTools);
       if (tools.length === 0) {
         throw new McpError(`${link.host} is an MCP server, but it has no tools to offer.`);
       }
-      return {
-        endpoint,
-        tools: tools.map(({ name, title, description, inputSchema, annotations }) =>
-          ({ name, title, description, inputSchema, annotations })),
-      };
+      return { endpoint, tools };
     } catch (error) {
       if (!(error instanceof McpError && error.answered)) {
         throw error;
@@ -226,26 +235,27 @@ function describeContent(part: CallToolResult["content"][number]): string {
   }
 }
 
-/** Calls a tool and returns its result as text. */
-export function callTool(
-  endpoint: Endpoint,
+/** Calls a tool of a connected server and returns its result as text. */
+export async function requestCall(
+  client: Client,
+  signal: AbortSignal,
   tool: McpTool,
   input: Record<string, unknown>,
-  access: Access,
-  { maxLength = MAX_RESULT_LENGTH, ...options }: CallOptions,
 ): Promise<{ text: string; failed: boolean }> {
-  return withClient(endpoint, access, { ...options, timeoutMs: CALL_TIMEOUT_MS }, async (client, signal) => {
-    const { content, structuredContent, isError } = await client.callTool(
-      { name: tool.name, arguments: input },
-      { signal, timeout: CALL_TIMEOUT_MS, toolDefinition: tool },
-    );
-    // Servers that send structured content repeat it as text, except for a few that leave the text out.
-    const text = content.map(describeContent).join("\n") || JSON.stringify(structuredContent) || "(empty result)";
-    return {
-      text: text.length > maxLength
-        ? `${text.slice(0, maxLength)}\n[Cut off here, ${text.length - maxLength} characters are missing. Ask for less at once to see them.]`
-        : text,
-      failed: isError === true,
-    };
-  });
+  const { content, structuredContent, isError } = await client.callTool(
+    { name: tool.name, arguments: input },
+    { signal, timeout: CALL_TIMEOUT_MS, toolDefinition: tool },
+  );
+  // Servers that send structured content repeat it as text, except for a few that leave the text out.
+  const text = content.map(describeContent).join("\n") || JSON.stringify(structuredContent) || "(empty result)";
+  return {
+    text: text.length > MAX_RESULT_LENGTH
+      ? `${text.slice(0, MAX_RESULT_LENGTH)}\n[Cut off here, ${text.length - MAX_RESULT_LENGTH} characters are missing. Ask for less at once to see them.]`
+      : text,
+    failed: isError === true,
+  };
 }
+
+/** Calls a tool of a hosted server. */
+export const callTool = (endpoint: Endpoint, tool: McpTool, input: Record<string, unknown>, access: Access, options: ConnectionOptions) =>
+  withClient(endpoint, access, { ...options, timeoutMs: CALL_TIMEOUT_MS }, (client, signal) => requestCall(client, signal, tool, input));

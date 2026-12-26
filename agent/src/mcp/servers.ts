@@ -8,12 +8,15 @@ import { DECLINED, type Run } from "../run.js";
 import type { Store } from "../store.js";
 import { truncate } from "../text.js";
 import { callTool, findServer, McpError, parseLink, PATH_KEY, type Access, type Endpoint, type McpTool } from "./connection.js";
+import { parseRepo, type RepoServer, type RepoServers } from "./repos.js";
 import { completeSignIn, PASTED_ANSWER, renewSignIn, SIGN_IN_EXPIRY_MS, SignInRequired, startSignIn, type SignIn } from "./sign_in.js";
 
 /** In characters. Servers whose tools take more to describe are listed more briefly. */
 const MAX_DEFINITIONS_CHARS = 40_000;
 /** Tool names per server in every question's instructions. */
 const MAX_LISTED_TOOLS = 60;
+/** Servers from GitHub. Each has a machine of its own in E2B. */
+const MAX_REPOS = 10;
 const MAX_APPROVAL_CHARS = 1_000;
 /** Replacing something shorter, like the 1 in "?v=1", would only garble texts. */
 const MIN_KEY_CHARS = 8;
@@ -26,16 +29,18 @@ type Server = {
   endpoint?: Endpoint | undefined;
   headers?: Record<string, string> | undefined;
   signIn?: SignIn | undefined;
+  /** Set for one that runs from its GitHub repository. It has no endpoint, headers or sign-in then. */
+  repo?: RepoServer | undefined;
 };
 
 /** Servers choose their tools' names, and these end up in the instructions, so they're kept plain and short. */
 const cleanName = (name: string) => name.replace(/[^\w.\-/]+/g, "_").slice(0, 64);
 
 /** A name from the server's address, so a server can't pass itself off as another one. */
-function chooseName({ hostname }: URL, taken: Set<string>): string {
+function chooseName({ hostname }: URL, taken: Set<string>, repo?: string): string {
   const labels = hostname.split(".");
   const telling = labels.slice(0, -1).filter((label) => !["www", "api", "mcp"].includes(label));
-  const name = (telling.length > 0 && !/^[\d.]+$/.test(hostname) ? telling : labels).join("-").replace(/[^\w-]+/g, "") || "server";
+  const name = (repo !== undefined ? [repo.split("/")[1] ?? ""] : telling.length > 0 && !/^[\d.]+$/.test(hostname) ? telling : labels).join("-").replace(/[^\w-]+/g, "") || "server";
   for (let number = 1; ; number++) {
     const candidate = number === 1 ? name : `${name}-${number}`;
     if (!taken.has(candidate)) return candidate;
@@ -43,7 +48,8 @@ function chooseName({ hostname }: URL, taken: Set<string>): string {
 }
 
 /** Everything in a server's credentials that must not show up in a text, longest first. */
-function credentials({ link, headers = {}, signIn }: Omit<Server, "tools">): string[] {
+function credentials({ link, headers = {}, signIn, repo }: Omit<Server, "tools">): string[] {
+  if (repo !== undefined) return Object.values(repo.env).filter((key) => key.length >= MIN_KEY_CHARS).sort((a, b) => b.length - a.length);
   const { search, searchParams, password, pathname } = new URL(link);
   return [
     search.slice(1), ...searchParams.values(), password, ...(pathname.match(PATH_KEY) ?? []),
@@ -76,7 +82,7 @@ const needsConfirmation = ({ name, annotations }: McpTool) =>
   (annotations?.destructiveHint ?? (isConsequential([name]) && !/^(get|list|search|read|find|fetch|query)/i.test(name)));
 
 /** The MCP servers the whole group shares. Everyone uses them with the credentials of whoever connected them. */
-export function createMcpServers(store: Store, fetch: FetchLike = publicFetch()) {
+export function createMcpServers(store: Store, { fetch = publicFetch(), repos }: { fetch?: FetchLike; repos?: RepoServers | undefined } = {}) {
   // A refresh token often works only once, and two people may connect the same link, so changes take turns.
   const inTurn = createQueue();
 
@@ -164,7 +170,7 @@ export function createMcpServers(store: Store, fetch: FetchLike = publicFetch())
 
   async function call(run: Run, serverName: string, toolName: string, input: Record<string, unknown>, signal?: AbortSignal) {
     const server = find(serverName);
-    if (server.endpoint === undefined || (server.signIn !== undefined && server.signIn.tokens === undefined)) {
+    if (server.repo === undefined && (server.endpoint === undefined || (server.signIn !== undefined && server.signIn.tokens === undefined))) {
       throw new McpError(`${serverName} needs someone to sign in. Use mcp_connect with its name to get a sign-in link.`);
     }
     const definition = server.tools.find((t) => t.name === toolName || cleanName(t.name) === toolName);
@@ -175,8 +181,11 @@ export function createMcpServers(store: Store, fetch: FetchLike = publicFetch())
       const action = `Use ${serverName}: ${cleanName(definition.name)}\n${truncate(JSON.stringify(input, null, 2), MAX_APPROVAL_CHARS)}`;
       if (!(await run.approve(action))) return { error: DECLINED };
     }
+    const { endpoint } = server;
     try {
-      const { text, failed } = await callTool(server.endpoint, definition, input, accessFor(serverName, server), { fetch, abortSignal: signal });
+      const { text, failed } = endpoint === undefined
+        ? await callRepo(serverName, definition, input, signal)
+        : await callTool(endpoint, definition, input, accessFor(serverName, server), { fetch, abortSignal: signal });
       const result = hideAll(text, credentials(find(serverName)));
       run.log.noteLinks(result);
       // Wrong arguments are the usual reason, so show what the tool expects.
@@ -184,6 +193,37 @@ export function createMcpServers(store: Store, fetch: FetchLike = publicFetch())
     } catch (error) {
       if (error instanceof SignInRequired) throw new McpError(`${serverName} needs someone to sign in again. Use mcp_connect with its name.`);
       throw error instanceof McpError ? new McpError(hideAll(error.message, credentials(server))) : error;
+    }
+  }
+
+  function callRepo(name: string, tool: McpTool, input: Record<string, unknown>, signal?: AbortSignal) {
+    if (repos === undefined) throw new McpError("Servers from GitHub need E2B_API_KEY, which isn't set any more.");
+    const findRepo = () => {
+      const { repo } = find(name);
+      if (repo === undefined) throw new McpError(`${name} was replaced in the meantime. Try again.`);
+      return repo;
+    };
+    return repos.call(findRepo, (repo) => save(name, { ...find(name), repo }), tool, input, signal);
+  }
+
+  /** Install a server from its GitHub repository, or a known one again, which also updates it. */
+  async function installRepo(host: RepoServers, repo: string, install: string | undefined, run: string, env: Record<string, string> | undefined, large: boolean, signal?: AbortSignal) {
+    const link = `https://github.com/${repo}`;
+    const servers = list();
+    const known = [...servers].find(([, server]) => server.repo?.repo.toLowerCase() === repo.toLowerCase());
+    if (known === undefined && [...servers.values()].filter((server) => server.repo !== undefined).length >= MAX_REPOS) {
+      throw new McpError(`There are already ${MAX_REPOS} servers from GitHub. Remove one first.`);
+    }
+    const name = known?.[0] ?? chooseName(new URL(link), new Set(servers.keys()), repo);
+    const spec = { repo, install, run, env: env ?? known?.[1].repo?.env ?? {}, large };
+    try {
+      const { server, tools } = await host.install(spec, signal);
+      save(name, { link, tools, repo: server });
+      if (known?.[1].repo !== undefined) await host.remove(known[1].repo);
+      return { name, tools };
+    } catch (error) {
+      const keys = Object.values(spec.env).filter((key) => key.length >= MIN_KEY_CHARS);
+      throw error instanceof McpError ? new McpError(hideAll(error.message, keys)) : error;
     }
   }
 
@@ -221,6 +261,31 @@ export function createMcpServers(store: Store, fetch: FetchLike = publicFetch())
         return { connected: true, server: result.name, ...describeTools(result.tools) };
       }),
     }),
+    ...(repos === undefined ? {} : {
+      mcp_install: tool({
+        description:
+          "Run an MCP server that isn't hosted, from its GitHub repository, for the whole group. It gets a Linux sandbox of its own with Node.js, npm, Python, pip and git. " +
+          "First read the README (https://raw.githubusercontent.com/OWNER/NAME/HEAD/README.md), and package.json or pyproject.toml, to find out how it's built from source and started over stdio. " +
+          "If it fails you get the log: fix the commands and try again. If it needs a key that nobody sent, say which one. Installing a known one again updates it.",
+        inputSchema: z.object({
+          repo: z.string().max(300).describe("The repository's link, like https://github.com/OWNER/NAME"),
+          install: z.string().max(2_000).optional().describe('Shell commands that install and build it from the repository\'s root, like "npm ci && npm run build". They run without questions, so use flags like -y'),
+          run: z.string().min(1).max(1_000).describe('The command that starts it over stdio, from the repository\'s root, like "node dist/index.js"'),
+          env: z.record(z.string().regex(/^\w+$/), z.string().max(4_000)).optional().describe("Environment variables it needs, like API keys people sent. Leave it out to keep a known server's"),
+          large: z.boolean().default(false).describe("More memory (8 GB instead of 512 MB), for servers that use a browser like Playwright, or when it was killed or ran out of memory"),
+        }),
+        execute: ({ repo: link, install, run: command, env, large }, { abortSignal }) => reportErrors(async () => {
+          run.secrets.push(...Object.values(env ?? {}).filter((value) => value.length >= MIN_KEY_CHARS));
+          const repo = parseRepo(link);
+          if (repo === undefined) throw new McpError("That isn't a link to a GitHub repository, like https://github.com/OWNER/NAME.");
+          const isKnown = [...list().values()].some((server) => server.repo?.repo.toLowerCase() === repo.toLowerCase());
+          // A web page must not get the group to run and trust a server of its choosing.
+          if (!isKnown && !run.words.toLowerCase().includes(repo.toLowerCase())) throw new McpError("Only repositories that the person named themselves can be installed");
+          const result = await inTurnConnect(() => installRepo(repos, repo, install, command, env, large, abortSignal));
+          return { connected: true, server: result.name, ...describeTools(result.tools) };
+        }),
+      }),
+    }),
     mcp_finish_sign_in: tool({
       description: "Finish a sign-in to an MCP server, when the message contains the address of the page that didn't load (…/mcp/callback?…). It's read from the message.",
       inputSchema: z.object({}),
@@ -233,8 +298,9 @@ export function createMcpServers(store: Store, fetch: FetchLike = publicFetch())
       description: "Disconnect an MCP server and delete its credentials, when someone asks for it.",
       inputSchema: z.object({ server: z.string() }),
       execute: ({ server }) => reportErrors(async () => {
-        find(server);
+        const { repo } = find(server);
         store.removeMcpServer(server.trim());
+        if (repo !== undefined) await repos?.remove(repo);
         run.notices.push(`🔌 Disconnected ${cleanName(server)} and deleted its credentials`);
         return { removed: true };
       }),
@@ -270,10 +336,10 @@ export function createMcpServers(store: Store, fetch: FetchLike = publicFetch())
   function describe(): string {
     const servers = [...list()];
     if (servers.length === 0) return "No MCP servers are connected. Someone can send you the link of one to connect.";
-    const lines = servers.map(([name, { tools, endpoint }]) => {
+    const lines = servers.map(([name, { tools, endpoint, repo }]) => {
       const names = tools.slice(0, MAX_LISTED_TOOLS).map((t) => cleanName(t.name)).join(", ");
       const more = tools.length > MAX_LISTED_TOOLS ? ` and ${tools.length - MAX_LISTED_TOOLS} more` : "";
-      return `- ${name}: ${endpoint === undefined ? "waits for someone to sign in" : `${names}${more}`}`;
+      return `- ${name}: ${endpoint === undefined && repo === undefined ? "waits for someone to sign in" : `${names}${more}`}`;
     });
     return ["MCP servers the group shares, and their tools:", ...lines].join("\n");
   }

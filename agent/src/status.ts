@@ -2,7 +2,7 @@ import { z } from "zod";
 
 const MAX_DETAIL_CHARS = 60;
 
-const Input = z.object({ url: z.string(), query: z.string(), language: z.string(), server: z.string(), tool: z.string() }).partial();
+const Input = z.object({ url: z.string(), query: z.string(), language: z.string(), server: z.string(), tool: z.string(), repo: z.string() }).partial();
 
 /** One short line, so nothing a page or person wrote can take over the message. */
 const short = (text: string) => {
@@ -12,7 +12,7 @@ const short = (text: string) => {
 
 /** What the group sees while a tool runs, or undefined for tools that take no time. */
 export function describeTool(name: string, rawInput: unknown): string | undefined {
-  const { url, query, language, server, tool } = Input.catch({}).parse(rawInput);
+  const { url, query, language, server, tool, repo } = Input.catch({}).parse(rawInput);
   const site = short(URL.parse(url ?? "")?.hostname || "a website");
   switch (name) {
     case "web_search":
@@ -33,6 +33,8 @@ export function describeTool(name: string, rawInput: unknown): string | undefine
     case "mcp_connect":
     case "mcp_finish_sign_in":
       return "🔌 Connecting an MCP server";
+    case "mcp_install":
+      return `🔌 Installing ${short(URL.parse(repo ?? "")?.pathname.slice(1) || "an MCP server")}, this can take a few minutes`;
     case "mcp_tools":
       return `🔌 Looking at what ${short(server ?? "the MCP server")} can do`;
     case "mcp_call":

@@ -131,7 +131,7 @@ Everyone in the group has the same rights, and they share your memory and MCP se
 Tools:
 - ${search ? "web_search finds pages. " : "There is no search tool. "}fetch makes HTTP requests to public URLs.${browser ? "\n- The browser_ tools use a real browser, for pages that need JavaScript, clicking or forms." : ""}${code ? "\n- run_code runs Python, JavaScript or bash in a disposable sandbox with internet access. Use it to calculate, process data or check how code behaves, instead of guessing." : ""}
 - remember and forget manage facts about the group.
-- The mcp_ tools connect and use MCP servers.
+- The mcp_ tools connect and use MCP servers. When someone sends a link to one, set it up right away, and find out from its docs how.
 Use them when the answer depends on facts you aren't sure about or that may have changed, or when you're asked to do something. Don't call tools for things you know well.
 
 Take initiative:

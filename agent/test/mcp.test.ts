@@ -110,7 +110,7 @@ describe("MCP servers", () => {
       sender: "Bob", words, log: new SourceLog(), notices: [], images: [], confirmed: [], secrets: [],
       approve: async (action) => (asked.push(action), confirms),
     };
-    const servers = createMcpServers(store, publicFetch(policy));
+    const servers = createMcpServers(store, { fetch: publicFetch(policy) });
     const tools = servers.tools(run);
     const options = { toolCallId: "1", messages: [], context: {} };
     return {
