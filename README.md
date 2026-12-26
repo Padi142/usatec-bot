@@ -138,10 +138,14 @@ ports. That's checked at connect time and on every redirect, and it reads at mos
 **Pictures.** The bot can attach pictures to its reply: ones from the web in their original quality, charts and files it
 made with code, and screenshots. Up to 10 per reply and 10 MB each. WebP and AVIF are converted to JPEG or PNG.
 
-**Code.** With `E2B_API_KEY` it runs Python, JavaScript or bash in an [E2B](https://e2b.dev) sandbox.
-Each question or job gets its own, started when it's first needed and killed when the answer is ready. The
-sandbox has internet access and no keys. A run has 10 minutes, and the model sees at most 4000
-characters of its output.
+**Code.** With `E2B_API_KEY` it runs Python, JavaScript or bash in an [E2B](https://e2b.dev) sandbox with internet access
+and no keys. A run has 10 minutes, and the model sees at most 4000 characters of its output.
+
+The group shares one sandbox, and it stays: files and installed packages are still there for later questions, also after a
+restart of the bot. It sleeps 15 minutes after its last run, wakes up in under a second, costs $0.13 per hour while awake,
+and is deleted after 30 days of sleep. Each question or job has variables of its own in it, so several can run
+at once, and a ❌ stops only the code of the one it's for. It has 2 GB of memory for all of them. When that runs out,
+running code is lost, but files aren't. Ask the bot to reset the sandbox to start with an empty one.
 
 **MCP servers.** Mention the bot with the link of a hosted [MCP](https://modelcontextprotocol.io)
 server to connect it for the whole group. Everyone then uses it with the account of whoever connected

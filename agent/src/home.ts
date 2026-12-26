@@ -50,8 +50,10 @@ const CLOUDFLARED = "https://github.com/cloudflare/cloudflared/releases/latest/d
 export const INSTALL_CLOUDFLARED = `command -v cloudflared || (curl -fsSL -o /usr/local/bin/cloudflared ${CLOUDFLARED} && chmod +x /usr/local/bin/cloudflared)`;
 export const startTunnel = (proxy: HomeProxy) =>
   `exec cloudflared access tcp --hostname ${proxy.host} --url ${TUNNEL_ADDRESS} >/tmp/cloudflared.log 2>&1`;
+/** Fails when no tunnel is listening. */
+export const TUNNEL_IS_OPEN = "(echo > /dev/tcp/127.0.0.1/1080) 2>/dev/null";
 export const WAIT_FOR_TUNNEL =
-  "for i in $(seq 100); do (echo > /dev/tcp/127.0.0.1/1080) 2>/dev/null && exit 0; sleep 0.1; done; cat /tmp/cloudflared.log; exit 1 # cloudflared";
+  `for i in $(seq 100); do ${TUNNEL_IS_OPEN} && exit 0; sleep 0.1; done; cat /tmp/cloudflared.log; exit 1 # cloudflared`;
 /** For cloudflared only, so the token isn't on any command line. */
 export const tunnelEnvironment = (proxy: HomeProxy) => ({ TUNNEL_SERVICE_TOKEN_ID: proxy.tokenId, TUNNEL_SERVICE_TOKEN_SECRET: proxy.tokenSecret });
 

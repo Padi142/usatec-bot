@@ -2,7 +2,7 @@ import { tool } from "ai";
 import { z } from "zod";
 import { FetchError, safeRequest, UnsafeUrlError, type Policy } from "./net.js";
 import type { Run } from "./run.js";
-import type { SandboxSession } from "./sandbox.js";
+import type { CodeSession } from "./sandbox.js";
 import { findUrls } from "./tools.js";
 
 export const MAX_IMAGES = 10;
@@ -28,7 +28,7 @@ export function findPictures(html: string, base: string): string[] {
 }
 
 /** Attach a picture to the reply: one from the web, or one that code made. */
-export function sendImageTool(run: Run, sandbox: SandboxSession | undefined, policy?: Policy) {
+export function sendImageTool(run: Run, sandbox: CodeSession | undefined, policy?: Policy) {
   function attach(data: Buffer) {
     if (run.images.length >= MAX_IMAGES) return { error: `A reply can have at most ${MAX_IMAGES} pictures` };
     if (data.length > MAX_IMAGE_BYTES || run.images.reduce((sum, image) => sum + image.length, data.length) > MAX_TOTAL_BYTES) {
@@ -49,7 +49,7 @@ export function sendImageTool(run: Run, sandbox: SandboxSession | undefined, pol
     execute: async ({ url, file }, { abortSignal }) => {
       if (file !== undefined && sandbox !== undefined) {
         try {
-          const data = Buffer.from(await (await sandbox.get()).files.read(file, { format: "bytes" }));
+          const data = Buffer.from(await sandbox.read(file));
           return isPicture(data) ? attach(data) : { error: "That file isn't a picture. Save it as PNG or JPEG" };
         } catch {
           return { error: `There's no file ${file} in the sandbox` };

@@ -32,6 +32,10 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
   name TEXT PRIMARY KEY,
   data TEXT NOT NULL
 );
+-- The E2B sandbox run_code wakes up again, at most one. See src/sandbox.ts.
+CREATE TABLE IF NOT EXISTS sandbox (
+  id TEXT NOT NULL
+);
 -- Reminders and scheduled prompts, see src/tasks.ts. next_run is in milliseconds since 1970 and
 -- only moves on once the run happened, so whatever was missed is simply still due.
 CREATE TABLE IF NOT EXISTS schedules (
@@ -164,6 +168,18 @@ export class Store {
 
   removeMcpServer(name: string): boolean {
     return this.#db.prepare("DELETE FROM mcp_servers WHERE name = ?").run(name).changes > 0;
+  }
+
+  sandboxId(): string | undefined {
+    return z.object({ id: z.string() }).optional().parse(this.#db.prepare("SELECT id FROM sandbox").get())?.id;
+  }
+
+  /** Remember this sandbox in place of the last one, or none. */
+  saveSandboxId(id: string | undefined): void {
+    this.transaction(() => {
+      this.#db.exec("DELETE FROM sandbox");
+      if (id !== undefined) this.#db.prepare("INSERT INTO sandbox (id) VALUES (?)").run(id);
+    });
   }
 
   /** Make several changes that a crash can't separate. */

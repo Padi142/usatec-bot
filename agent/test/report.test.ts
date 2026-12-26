@@ -35,7 +35,7 @@ describe("failure reports", () => {
       },
     });
     const store = new Store(":memory:");
-    const ask = createAsk({ baseURL: "http://llm.test/v1", apiKey: "k", defaultModel: "agentic", exaApiKey: undefined, startSandbox: undefined, browserURL: undefined, store, mcp: createMcpServers(store) }, () => model);
+    const ask = createAsk({ baseURL: "http://llm.test/v1", apiKey: "k", defaultModel: "agentic", exaApiKey: undefined, sandbox: undefined, browserURL: undefined, store, mcp: createMcpServers(store) }, () => model);
     const error: unknown = await ask({ question: "my private question https://secret.example/q" }).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(AskError);
     const report = formatFailure(error as AskError, "agentic", 64_233);

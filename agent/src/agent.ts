@@ -14,7 +14,7 @@ import { hideAll, hideKeys, redact } from "./redact.js";
 import type { Run } from "./run.js";
 import { createRuns } from "./runs.js";
 import { ANY_SITE, signGrant, type HomeProxy } from "./home.js";
-import { runCodeTool, SandboxSession, type Runner } from "./sandbox.js";
+import { CodeSession, runCodeTool, type GroupSandbox } from "./sandbox.js";
 import { describeTool, WAITING_STATUS } from "./status.js";
 import type { Store } from "./store.js";
 import type { Tasks } from "./tasks.js";
@@ -120,8 +120,8 @@ export type AgentConfig = {
   apiKey: string;
   defaultModel: string;
   exaApiKey: string | undefined;
-  /** Starts an E2B sandbox for the run_code tool. Without it, the agent can't run code. */
-  startSandbox: (() => Promise<Runner>) | undefined;
+  /** Where the run_code tool works. Without it, the agent can't run code. */
+  sandbox: GroupSandbox | undefined;
   /** What the agent remembers. */
   store: Store;
   /** The MCP servers the group shares. */
@@ -281,7 +281,7 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
         return approved;
       },
     };
-    const sandbox = config.startSandbox && new SandboxSession(config.startSandbox);
+    const sandbox = config.sandbox && new CodeSession(config.sandbox);
     const { home } = config;
     // The browser's credentials cover any site, but run out after any question would have ended.
     const signHome = home && (() => signGrant(home.secret, { server: "browser", hosts: [ANY_SITE], expires: Date.now() + HOME_GRANT_MS }));
@@ -394,7 +394,7 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
       throw new AskError("model_error", redact(cause instanceof Error ? cause.message : String(cause)), upstream, trace, detail, run.notices);
     } finally {
       runs.end(active);
-      // Not awaited, so ending the sandbox and the browser doesn't hold up the answer.
+      // Not awaited, so ending the code session and the browser doesn't hold up the answer.
       void sandbox?.close();
       void browser?.close();
     }

@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { findPictures, MAX_IMAGE_BYTES, MAX_IMAGES, sendImageTool } from "../src/images.js";
 import type { Policy } from "../src/net.js";
 import type { Run } from "../src/run.js";
-import { SandboxSession, type Runner } from "../src/sandbox.js";
+import { fakeSession } from "./fake_sandbox.js";
 import { SourceLog } from "../src/tools.js";
 
 const PNG = Buffer.from("\x89PNG\r\n\x1a\nposter", "latin1");
@@ -30,13 +30,7 @@ describe("send_image", () => {
 
   function start(files: Record<string, Buffer> = {}) {
     const run: Run = { sender: "Bob", words: "", log: new SourceLog(), approve: async () => false, notices: [], images: [], confirmed: [], secrets: [] };
-    const runner: Runner = {
-      runCode: async () => ({ logs: { stdout: [], stderr: [] }, results: [] }),
-      files: { read: async (path) => files[path] ?? Promise.reject(new Error("not found")) },
-      setTimeout: async () => undefined,
-      kill: async () => undefined,
-    };
-    const send = sendImageTool(run, new SandboxSession(async () => runner), policy);
+    const send = sendImageTool(run, fakeSession({ files }), policy);
     return { run, send: (input: { url?: string; file?: string }) => send.execute?.(input, { toolCallId: "1", messages: [], context: {} }) };
   }
 

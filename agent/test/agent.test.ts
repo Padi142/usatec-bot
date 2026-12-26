@@ -17,7 +17,7 @@ import { createTasks } from "../src/tasks.js";
 function configure() {
   const store = new Store(":memory:");
   return {
-    baseURL: "http://llm.test/v1", apiKey: "k", defaultModel: "agentic", exaApiKey: undefined, startSandbox: undefined,
+    baseURL: "http://llm.test/v1", apiKey: "k", defaultModel: "agentic", exaApiKey: undefined, sandbox: undefined,
     browserURL: undefined, store, mcp: createMcpServers(store),
   };
 }

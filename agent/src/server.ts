@@ -29,7 +29,7 @@ import { loadHomeProxy } from "./home.js";
 import { createRepoServers } from "./mcp/repos.js";
 import { createMcpServers } from "./mcp/servers.js";
 import { redact } from "./redact.js";
-import { startE2bSandbox } from "./sandbox.js";
+import { e2bSandboxes, GroupSandbox } from "./sandbox.js";
 import { formatFailure } from "./report.js";
 import { Store } from "./store.js";
 import { createTasks, Outcome, type Tasks } from "./tasks.js";
@@ -156,7 +156,7 @@ function main(): void {
     apiKey: required("LLM_API_KEY"),
     defaultModel,
     exaApiKey,
-    startSandbox: e2bApiKey === undefined ? undefined : startE2bSandbox(e2bApiKey, home),
+    sandbox: e2bApiKey === undefined ? undefined : new GroupSandbox(e2bSandboxes(e2bApiKey, home), store),
     home,
     store,
     mcp: createMcpServers(store, {

@@ -5,7 +5,8 @@ import { createEgressProxy } from "../src/browser/egress.js";
 import { BrowserSession } from "../src/browser/tools.js";
 import { ANY_SITE, proxyEnvironment, signGrant } from "../src/home.js";
 import type { Run } from "../src/run.js";
-import { runCodeTool, SandboxSession, type Runner } from "../src/sandbox.js";
+import { runCodeTool } from "../src/sandbox.js";
+import { fakeSession } from "./fake_sandbox.js";
 
 const SECRET = "test-secret-that-is-long-enough-123456";
 const cleanUps: Array<() => unknown> = [];
@@ -98,31 +99,17 @@ describe("the browser's way out through the home connection", () => {
 });
 
 describe("run_code through the home connection", () => {
-  function fake(home?: () => Promise<Record<string, string>>) {
-    const envs: Array<Record<string, string> | undefined> = [];
-    const runner: Runner = {
-      runCode: async (_code, { envs: given }) => (envs.push(given), { logs: { stdout: ["ok"], stderr: [] }, results: [] }),
-      files: { read: async () => new Uint8Array() },
-      setTimeout: async () => undefined,
-      kill: async () => undefined,
-      ...(home ? { home } : {}),
-    };
-    return { runner, envs };
-  }
   const options = { toolCallId: "1", messages: [], context: {} };
 
-  it("only gets the proxy for runs that ask, and opens the way once", async () => {
-    let opened = 0;
+  it("only gets the proxy for runs that ask", async () => {
     const env = proxyEnvironment(signGrant(SECRET, { server: "run_code", hosts: [ANY_SITE] }));
-    const { runner, envs } = fake(async () => (opened++, env));
-    const tool = runCodeTool(new SandboxSession(async () => runner), true);
+    const envs: Array<Record<string, string> | undefined> = [];
+    const tool = runCodeTool(fakeSession({ run: (_code, given) => (envs.push(given), {}), home: async () => env }), true);
     await tool.execute?.({ language: "python", code: "1" }, options);
     await tool.execute?.({ language: "python", code: "2", home: true }, options);
     expect(envs[0]).toBeUndefined();
     expect(envs[1]?.["HTTPS_PROXY"]).toMatch(/^http:\/\/[\w-]+:[\w-]+@127\.0\.0\.1:1080$/);
-    expect(opened).toBe(1);
   });
-
 });
 
 describe("the browser tool", () => {
