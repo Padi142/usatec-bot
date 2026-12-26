@@ -14,12 +14,14 @@ from tldr_bot import embeds
 from tldr_bot.embeds import (
     MAX_LINKS,
     EmbedClient,
+    EmbedError,
     Media,
     Post,
     PostLink,
     bluesky_post,
     find_post_links,
     format_post,
+    fxalza_post,
     fxtwitter_post,
     host_allowed,
     is_public_ip,
@@ -98,6 +100,9 @@ RICKROLL = PostLink("youtube", "/watch?v=dQw4w9WgXcQ")
     ("https://x.com/jack/status/20, and", PostLink("x", "/jack/status/20")),
     ("https://redd.it/haucpf!", PostLink("reddit", "/comments/haucpf")),
     ("https://x.com/jack/status/20#m", PostLink("x", "/jack/status/20")),
+    ("https://www.alza.cz/pet/animalin-90-g-d12549313.htm?evt=ac&o=1", PostLink("alza", "fxalza.cz/pet/animalin-90-g-d12549313.htm")),
+    ("https://m.alza.sk/x-d1.htm", PostLink("alza", "sk.fxalza.cz/x-d1.htm")),
+    ("https://hu.fxalza.cz/x-d1.htm", PostLink("alza", "hu.fxalza.cz/x-d1.htm")),
     ("https://www.youtube.com/watch?v=dQw4w9WgXcQ", RICKROLL),
     ("https://youtube.com/watch?v=dQw4w9WgXcQ&t=42s", RICKROLL),
     ("https://m.youtube.com/watch?t=42s&list=PLx_1&v=dQw4w9WgXcQ&index=2", RICKROLL),
@@ -135,6 +140,9 @@ def test_finds_post_links(text, expected):
     "https://redd.it/haucpf.evil.com",
     "https://bsky.app/profile/a.b/post/3l6oveex3ii2l.x",
     # YouTube pages that aren't one video, and IDs of the wrong length.
+    "https://www.alza.cz/mobily/18843445.htm",
+    "https://www.alza.cz.evil.com/x-d1.htm",
+    "https://notalza.cz/x-d1.htm",
     "https://www.youtube.com/@RickAstleyYT",
     "https://www.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI",
     "https://www.youtube.com/watch?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI",
@@ -744,3 +752,11 @@ async def test_bot_stays_silent_when_instagram_doesnt_say_why(oembed):
     bot.handle(envelope(group_data("https://www.instagram.com/reel/DgBGHZ3OLuN/", ts=1)))
     await finish_tasks(bot)
     assert bot.signal.sent == []
+
+
+def test_fxalza_product_has_its_link_and_an_unknown_one_is_an_error():
+    url = "https://fxalza.cz/x-d1.htm"
+    meta = {"og:title": ["Kočka | 390 Kč"], "og:description": ["390 Kč • Mňau"], "og:image": ["https://image.alza.cz/x.jpg"]}
+    assert fxalza_post(meta, url) == Post("Kočka | 390 Kč", f"390 Kč • Mňau\n\n{url}", (Media("image", "https://image.alza.cz/x.jpg"),))
+    with pytest.raises(EmbedError):
+        fxalza_post({"og:title": ["X"]}, url)

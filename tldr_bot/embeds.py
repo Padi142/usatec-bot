@@ -1,4 +1,4 @@
-"""Inline previews of social posts (X, Instagram, TikTok, Reddit, Bluesky) and YouTube videos.
+"""Inline previews of social posts (X, Instagram, TikTok, Reddit, Bluesky), YouTube videos and Alza products.
 
 The platforms themselves block bots, so each platform has an ordered list of providers: public
 "fix embed" services (fxtwitter, InstaFix, fxTikTok, vxReddit, ...), Bluesky's public API and
@@ -35,7 +35,7 @@ import httpx
 
 log = logging.getLogger(__name__)
 
-Platform = Literal["x", "instagram", "tiktok", "reddit", "bluesky", "youtube"]
+Platform = Literal["x", "instagram", "tiktok", "reddit", "bluesky", "youtube", "alza"]
 MediaKind = Literal["image", "video"]
 
 # Links embedded per message, so a pasted list of links can't turn into a flood.
@@ -114,6 +114,11 @@ _TRAILING = ".,;:!?)]}…"
 # YouTube video IDs are always 11 of these.
 _YOUTUBE_ID = r"([A-Za-z0-9_-]{11})"
 
+
+def _fxalza_host(country: str) -> str:
+    return "fxalza.cz" if country == "cz" else f"{country}.fxalza.cz"
+
+
 # Each pattern matches host + path (without the scheme) and builds the path its providers take.
 _LINK_PATTERNS: tuple[tuple[Platform, re.Pattern[str], Callable[[re.Match[str]], str]], ...] = (
     (
@@ -165,6 +170,17 @@ _LINK_PATTERNS: tuple[tuple[Platform, re.Pattern[str], Callable[[re.Match[str]],
         "bluesky",
         re.compile(r"bsky\.app/profile/([\w.:-]{3,253})/post/(\w{5,20})" + _END, re.IGNORECASE),
         lambda m: f"/profile/{m[1]}/post/{m[2]}",
+    ),
+    (
+        # Products only, whose pages end in "-d<id>.htm". fxalza.cz serves the other countries on subdomains,
+        # so this path starts with the host.
+        "alza",
+        re.compile(
+            r"(?:(?:www\.|m\.)?alza\.(?P<tld>cz|sk|hu|de|at)|(?:www\.|(?P<sub>sk|hu|de|at)\.)?fxalza\.cz)"
+            r"(?P<path>/[\w%.~/-]{0,300}-d\d{1,12}\.htm)" + _END,
+            re.IGNORECASE | re.ASCII,
+        ),
+        lambda m: _fxalza_host((m["sub"] or m["tld"] or "cz").lower()) + m["path"],
     ),
     # Every form of a YouTube link becomes its watch path, so the same video posted twice is one link.
     # Only the host and path words ignore case: IDs are case-sensitive, and a case-insensitive
@@ -385,6 +401,17 @@ def fxbsky_post(meta: dict[str, list[str]], base_url: str) -> Post:
     return Post(post.author, post.text, media)
 
 
+def fxalza_post(meta: dict[str, list[str]], base_url: str) -> Post:
+    """fxalza's product pages: name and price in the title, price history and details in the description.
+
+    A product it doesn't know, or a link that isn't one, gets a page without a picture.
+    """
+    post = og_post(meta, base_url)
+    if not post.media:
+        raise EmbedError("fxalza doesn't know the product")
+    return Post(post.author, "\n\n".join(t for t in (post.text, base_url) if t), post.media)
+
+
 # --- JSON parsing --------------------------------------------------------------
 
 def _best_mp4(formats: object) -> str | None:
@@ -588,6 +615,11 @@ PLATFORMS: dict[Platform, PlatformConfig] = {
         # Unknown and private videos are an HTTP error, so they get no embed.
         (JsonProvider("YouTube", "https://www.youtube.com", youtube_post, _youtube_path),),
         frozenset({"i.ytimg.com"}),
+    ),
+    "alza": PlatformConfig(
+        # Alza itself blocks data centers. The host is part of the link's path.
+        (OgProvider("fxalza", "https://", fxalza_post),),
+        frozenset({"fxalza.cz", "image.alza.cz", "cdn.alza.cz"}),
     ),
 }
 

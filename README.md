@@ -220,7 +220,7 @@ it needs `CAT_GEN_API_KEY` to be set.
 
 Links to social posts get the post inline: the bot replies with the author and text, and with
 the post's pictures and videos as attachments, so nobody has to open the app. This works for X,
-Instagram, TikTok, Reddit, Bluesky and YouTube, up to 3 links per message. The platforms block bots, so
+Instagram, TikTok, Reddit, Bluesky, YouTube and Alza, up to 3 links per message. The platforms block bots, so
 the bot asks public "fix embed" services instead, trying the next one when a service is down:
 
 | Platform  | Services, in order                                              |
@@ -231,12 +231,14 @@ the bot asks public "fix embed" services instead, trying the next one when a ser
 | Reddit    | vxreddit.com, rxddit.com                                         |
 | Bluesky   | Bluesky's public API, fxbsky.app                                 |
 | YouTube   | YouTube's oEmbed API                                             |
+| Alza      | fxalza.cz                                                        |
 
 When none of them has the post, the bot stays silent rather than posting a link nobody asked
 for, unless Instagram says why: age-restricted posts and limited accounts can't be seen without
 logging in, and the bot replies with Instagram's reason, or says the post was deleted or is private. A service whose pictures or videos don't download is followed by the next one, for the media
 only: the text comes from the first service that had it. That's how Bluesky videos get attached,
 since Bluesky's API only has them as streams. Without fxbsky.app, they come as their thumbnail.
+An Alza product comes as its name, price, price history, picture and fxalza.cz link. Other Alza pages get nothing.
 A YouTube video comes as its channel, title and thumbnail, without the video itself: YouTube
 blocks downloads from data-center servers like the bot's, and most videos are far over 50 MB.
 That covers watch, youtu.be, Shorts, live and YouTube Music links, but not channels or playlists.
