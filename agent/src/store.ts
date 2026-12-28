@@ -2,8 +2,8 @@ import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import type { ModelUse } from "./usage.js";
 
-/** All facts together, in characters. They're part of every request, so they have to stay few. */
-export const MAX_FACTS_CHARS = 3_000;
+/** All facts together, in characters. They're part of every model call, so this bounds what they cost: roughly 10,000 tokens when full. */
+export const MAX_FACTS_CHARS = 30_000;
 /** How much of the conversation a question comes with, newest turns first. */
 export const MAX_HISTORY_CHARS = 16_000;
 /** Turns kept in the database. Older ones are deleted. */

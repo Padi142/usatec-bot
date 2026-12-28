@@ -106,7 +106,7 @@ say about their tools, so an unusual name can slip through.
 
 **Memory.** The bot remembers its own conversation with the group: the newest 16,000 characters come
 along with each question. "Forget our conversation" clears it. It also keeps short facts, such as
-"Bob is vegan", up to 3000 characters in total, and replies with a 🧠 line whenever it changes one. Ask
+"Bob is vegan", up to 30,000 characters in total, and replies with a 🧠 line whenever it changes one. Ask
 what it remembers, or tell it to forget something.
 
 **Token use.** Ask how many tokens it used. It adds up what e-INFRA reports with every answer, by day and model,
