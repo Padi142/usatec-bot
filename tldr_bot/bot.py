@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from . import ask
-from .ask import AgentClient, AgentError, OutboxMessage, ReplyContext, format_answer, parse_ask_command, split_model
+from .ask import AgentClient, AgentError, FactError, OutboxMessage, ReplyContext, format_answer, parse_ask_command, split_model
 from .cats import GRID_LAYOUTS, CatClient, CatError, CatGenClient
 from .commands import normalize_command
 from .config import Config
@@ -31,9 +31,22 @@ from .features import (
     issue_title,
     parse_feature_command,
 )
+from .ignore import IGNORE_USAGE, dump_ignored, load_ignored, parse_ignore_command
 from .kachna import KachnaClient, KachnaError, format_kachna, parse_kachna_command
 from .live_reply import LiveReply
 from .llm import QUICK_TIMEOUT, LLMClient, LLMError, ModelInfo
+from .memory import (
+    MAX_FACT_CHARS,
+    MEMORY_USAGE,
+    MemoryAdd,
+    MemoryCommand,
+    MemoryEdit,
+    MemoryRemove,
+    MemoryShow,
+    MemoryUsage,
+    format_facts,
+    parse_memory_command,
+)
 from .pictures import sendable_pictures
 from .reactions import (
     INSTRUCTIONS,
@@ -67,10 +80,12 @@ from .signal_api import (
     GroupEdit,
     GroupMessage,
     GroupReaction,
+    UNKNOWN_MENTION,
     SignalClient,
     Sticker,
     Tag,
     find_tags,
+    mention_name,
     parse_event,
     public_name,
     render_mentions,
@@ -132,6 +147,8 @@ TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 # Settings key for the model chosen with /model.
 MODEL_SETTING = "llm_model"
 REACTION_RULES_SETTING = "reaction_rules"
+# The people /ignore turned the bot off for.
+IGNORED_SETTING = "ignored_people"
 # Coolify deploys this branch. Its head stands in for the deployed commit without SOURCE_COMMIT.
 DEPLOYED_BRANCH = "master"
 # Per group, the commit it last heard about, so a failed send only retries that group.
@@ -680,6 +697,22 @@ class TldrBot:
                 # Only the text changes: a picture description stays with the message.
                 text = render_mentions(event.text, event.mentions, self._display_name)
                 self.store.edit(event.group_id, event.sender_id, event.target_timestamp, text)
+            # Even from someone who's ignored: a confirmation is for the whole group.
+            case GroupMessage() if self._decides_by_reply(event):
+                pass
+            # Before the check below, so that ignored people can get out by themselves.
+            case GroupMessage() if (ignore := parse_ignore_command(command_body)) is not None and not (
+                ignore and self._ignores(event)
+            ):
+                log.info("/%s from %s in group %s", "ignore" if ignore else "unignore", event.sender_name, event.group_id)
+                self._spawn(self.run_ignore(event, ignore))
+            case GroupMessage() if self._ignores(event) and (
+                command_body.lstrip().startswith("/") or self._is_for_bot(event)
+            ):
+                log.info("Ignoring a message from %s in group %s", event.sender_name, event.group_id)
+            case GroupMessage() if (memory_command := parse_memory_command(command_body)) is not None:
+                log.info("/memory from %s in group %s", event.sender_name, event.group_id)
+                self._spawn(self.run_memory(event, memory_command))
             case GroupMessage() if is_macka_command(command_text):
                 log.info("/macka from %s in group %s", event.sender_name, event.group_id)
                 self._spawn(self.run_macka(event))
@@ -704,8 +737,6 @@ class TldrBot:
             case GroupMessage() if (react_command := parse_react_command(command_text)) is not None:
                 log.info("/react from %s in group %s", event.sender_name, event.group_id)
                 self._spawn(self.run_react_command(event, react_command))
-            case GroupMessage() if self._decides_by_reply(event):
-                pass
             case GroupMessage() if (asked := parse_ask_command(command_body)) is not None or (
                 self.agent is not None and self._is_for_bot(event) and parse_command(command_body) is None
             ):
@@ -730,8 +761,9 @@ class TldrBot:
                     # A redelivered message was already described, judged and considered for a reply.
                     if self.store.add(message):
                         self._queue_reaction(event)
-                        self._queue_sleep_reply(event)
-                        self._queue_embeds(event)
+                        if not self._ignores(event):
+                            self._queue_sleep_reply(event)
+                            self._queue_embeds(event)
                 else:
                     log.info("/tldr from %s in group %s", event.sender_name, event.group_id)
                     self._spawn(self.run_tldr(event, command))
@@ -743,7 +775,7 @@ class TldrBot:
         group message, so strangers get no way in and no reply.
         """
         command = parse_react_command(normalize_command(msg.text))
-        if command is None:
+        if command is None or self._ignores(msg):
             return
         if self.store.display_name(msg.sender_id) is None:
             log.info("Ignoring direct /react from unknown sender %s", msg.sender_id)
@@ -1213,7 +1245,7 @@ class TldrBot:
         if description is not None:
             self.store.set_picture(msg.group_id, msg.sender_id, msg.timestamp, description)
         rules = self.reaction_rules
-        if not rules:
+        if not rules or self._ignores(msg):
             return
         state = judged_state(await self._judged_text(msg), description)
         if not state:
@@ -1292,6 +1324,74 @@ class TldrBot:
         except StickerError as e:
             log.warning("Sticker lookup failed: %s", e)
             return None
+
+    @property
+    def ignored(self) -> tuple[str, ...]:
+        return load_ignored(self.store.setting(IGNORED_SETTING))
+
+    def _ignores(self, msg: GroupMessage | DirectMessage) -> bool:
+        return msg.sender_id in self.ignored
+
+    async def run_ignore(self, msg: GroupMessage, ignore: bool) -> None:
+        try:
+            await self.reply(msg, await self._ignore_reply(msg, ignore))
+        except Exception:
+            log.exception("/ignore failed")
+
+    async def _ignore_reply(self, msg: GroupMessage, ignore: bool) -> str:
+        """Ignore the people a message mentions, or stop ignoring them, and return what to tell the sender."""
+        if any(self._is_bot(m.uuid, m.number) for m in msg.mentions):
+            return "I can't ignore myself."
+        people = {m.uuid or m.number: mention_name(m, self._display_name) for m in msg.mentions if m.uuid or m.number}
+        if not people:  # a name typed by hand
+            people = {t.member_id: self._display_name(t.member_id) or UNKNOWN_MENTION for t in await self._tags(msg.group_id, msg.body or "")}
+        # Signal doesn't let people mention themselves.
+        if not people and not ignore and self._ignores(msg):
+            people = {msg.sender_id: public_name(msg.sender_name)}
+        # Read only now that nothing is awaited any more, so two commands at once can't undo each other.
+        ignored = self.ignored
+        if not people:
+            names = ", ".join(self._display_name(i) or UNKNOWN_MENTION for i in ignored)
+            return f"I'm ignoring: {names or 'nobody'}\n\n{IGNORE_USAGE}"
+        kept = tuple(i for i in ignored if i not in people)
+        self.store.set_setting(IGNORED_SETTING, dump_ignored((*kept, *people) if ignore else kept))
+        names = ", ".join(people.values())
+        if ignore:
+            return f"🔇 I'm ignoring {names} now. Anyone can undo it with /unignore @Name, and they can with just /unignore."
+        return f"🔊 I'm not ignoring {names} any more."
+
+    async def run_memory(self, msg: GroupMessage, command: MemoryCommand) -> None:
+        try:
+            # A reply to it is for the bot, like "forget 3, it's wrong".
+            await self.reply(msg, await self._memory_reply(msg, command), conversation=True)
+        except Exception:
+            log.exception("/memory failed")
+
+    async def _memory_reply(self, msg: GroupMessage, command: MemoryCommand) -> str:
+        """Carry out a /memory command and return what to tell the sender."""
+        if self.agent is None:
+            return "I have no memory here (AGENT_URL is missing)."
+        if isinstance(command, MemoryUsage):
+            return MEMORY_USAGE
+        if isinstance(command, MemoryAdd | MemoryEdit) and len(command.fact) > MAX_FACT_CHARS:
+            return f"That's too long for one fact, the limit is {MAX_FACT_CHARS} characters."
+        try:
+            result = await self.agent.facts(command, public_name(msg.sender_name))
+        except FactError as e:
+            return str(e)
+        except AgentError as e:
+            log.error("/memory failed: %s", e)
+            return "Sorry, I can't get to my memory right now."
+        match command:
+            case MemoryShow(search=search):
+                return format_facts(result, search)
+            case MemoryAdd():
+                return "\n".join(f"🧠 Remembered as {f.id}: {f.fact}" for f in result.facts)
+            case MemoryEdit():
+                return "\n".join(f"🧠 Fact {f.id} is now: {f.fact}" for f in result.facts)
+            case MemoryRemove(ids=ids):
+                missing = [i for i in ids if all(f.id != i for f in result.facts)]
+                return "\n".join([f"🧠 Forgot: {f.fact}" for f in result.facts] + [f"There's no fact {i}." for i in missing])
 
     async def run_react_command(self, msg: GroupMessage | DirectMessage, command: ReactCommand) -> None:
         try:

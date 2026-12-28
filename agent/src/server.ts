@@ -14,6 +14,9 @@
  *     call. approval is the id for /approvals when the group has to confirm text. See src/tasks.ts.
  *   POST /usage {model, input, cached, output, cost} -> 204, after adding a model call the bot made
  *     itself, like for /tldr, to the tokens used. See src/usage.ts.
+ *   POST /facts {action: "list"} or {action: "add", fact, sender} or {action: "edit", id, fact, sender}
+ *     or {action: "remove", ids} -> 200 {facts: [{id, fact, added_by}], used, max} with the facts it was about,
+ *     or 409 {error}  full, looks_like_key or not_found. For /memory, see src/memory.ts.
  *   GET /health -> 200 {ok: true, search, code, browser}
  *
  * The last line is always the answer or an error. report is plain text saying what went wrong,
@@ -30,6 +33,7 @@ import { e2bMachines } from "./mcp/machines.js";
 import { loadHomeProxy } from "./home.js";
 import { createRepoServers } from "./mcp/repos.js";
 import { createMcpServers } from "./mcp/servers.js";
+import { changeFacts, FactsRequest } from "./memory.js";
 import { redact } from "./redact.js";
 import { e2bSandboxes, GroupSandbox } from "./sandbox.js";
 import { formatFailure } from "./report.js";
@@ -75,7 +79,7 @@ export function createHandler(
   return async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
     if (req.method === "GET" && req.url === "/health") return send(res, 200, { ok: true, ...capabilities });
     const approvalId = /^\/approvals\/([0-9a-f-]{36})$/.exec(req.url ?? "")?.[1];
-    if (req.url !== "/ask" && req.url !== "/outbox" && req.url !== "/usage" && approvalId === undefined) return send(res, 404, { error: "not_found" });
+    if (!["/ask", "/outbox", "/usage", "/facts"].includes(req.url ?? "") && approvalId === undefined) return send(res, 404, { error: "not_found" });
     if (req.method !== "POST") return send(res, 405, { error: "method_not_allowed" });
 
     let json: unknown;
@@ -96,6 +100,13 @@ export function createHandler(
       if (store === undefined) return send(res, 404, { error: "not_found" });
       store.addUse(localDay(), use.data);
       return void res.writeHead(204).end();
+    }
+    if (req.url === "/facts") {
+      const request = FactsRequest.safeParse(json);
+      if (!request.success) return send(res, 400, { error: "invalid_request" });
+      if (store === undefined) return send(res, 404, { error: "not_found" });
+      const result = changeFacts(store, request.data);
+      return send(res, "error" in result ? 409 : 200, result);
     }
     // Stop working or waiting when the bot gives up on the request.
     const abort = new AbortController();

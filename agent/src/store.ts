@@ -4,6 +4,8 @@ import type { ModelUse } from "./usage.js";
 
 /** All facts together, in characters. They're part of every model call, so this bounds what they cost: roughly 10,000 tokens when full. */
 export const MAX_FACTS_CHARS = 30_000;
+/** One fact, in characters. */
+export const MAX_FACT_CHARS = 500;
 /** How much of the conversation a question comes with, newest turns first. */
 export const MAX_HISTORY_CHARS = 16_000;
 /** Turns kept in the database. Older ones are deleted. */
@@ -122,13 +124,28 @@ export class Store {
     return z.array(Fact).parse(this.#db.prepare("SELECT id, fact, added_by FROM facts ORDER BY id").all());
   }
 
+  /** How many characters all facts take together, of MAX_FACTS_CHARS. */
+  factsLength(): number {
+    return this.facts().reduce((sum, f) => sum + f.fact.length, 0);
+  }
+
   /** Save a fact, or null when the list is full. */
   addFact(text: string, addedBy: string): Fact | null {
     const fact = toLine(text);
-    const used = this.facts().reduce((sum, f) => sum + f.fact.length, 0);
-    if (used + fact.length > MAX_FACTS_CHARS) return null;
+    if (this.factsLength() + fact.length > MAX_FACTS_CHARS) return null;
     return Fact.parse(
       this.#db.prepare("INSERT INTO facts (fact, added_by) VALUES (?, ?) RETURNING id, fact, added_by").get(fact, toLine(addedBy)),
+    );
+  }
+
+  /** Reword a fact, which keeps its number. "full" when the new text doesn't fit, null if there's none with this id. */
+  editFact(id: number, text: string, editedBy: string): Fact | "full" | null {
+    const old = this.facts().find((f) => f.id === id);
+    if (old === undefined) return null;
+    const fact = toLine(text);
+    if (this.factsLength() - old.fact.length + fact.length > MAX_FACTS_CHARS) return "full";
+    return Fact.parse(
+      this.#db.prepare("UPDATE facts SET fact = ?, added_by = ? WHERE id = ? RETURNING id, fact, added_by").get(fact, toLine(editedBy), id),
     );
   }
 

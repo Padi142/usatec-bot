@@ -19,6 +19,7 @@ from typing import Literal
 import httpx
 
 from .llm import ModelUse, redact
+from .memory import Fact, Facts, MemoryAdd, MemoryEdit, MemoryRemove, MemoryShow
 
 log = logging.getLogger(__name__)
 
@@ -119,6 +120,16 @@ class AgentError(Exception):
         self.notices = notices
 
 
+class FactError(Exception):
+    """Why the agent refused to change its facts, as text for the group."""
+
+
+_FACT_ERRORS = {
+    "full": "My memory is full. Remove something first, /memory shows what's there.",
+    "looks_like_key": "That looks like a key or password, and everyone can see facts. Send it to me in a normal message and I'll store it safely.",
+    "not_found": "I don't have a fact with that number. /memory shows them all.",
+}
+
 _ERROR_CODES: dict[str, AgentErrorCode] = {"tools_unsupported": "tools_unsupported", "timeout": "timeout"}
 
 
@@ -198,6 +209,30 @@ class AgentClient:
             raise AgentError("unavailable", type(e).__name__) from e
         return resp.status_code == 200
 
+    async def facts(self, command: MemoryShow | MemoryAdd | MemoryEdit | MemoryRemove, sender: str) -> Facts:
+        """Carry out a /memory command and return the facts it was about. Raises FactError or AgentError."""
+        match command:
+            case MemoryShow():
+                body: dict[str, object] = {"action": "list"}
+            case MemoryAdd(fact=fact):
+                body = {"action": "add", "fact": fact, "sender": sender}
+            case MemoryEdit(id=id, fact=fact):
+                body = {"action": "edit", "id": id, "fact": fact, "sender": sender}
+            case MemoryRemove(ids=ids):
+                body = {"action": "remove", "ids": ids}
+        try:
+            resp = await self._http.post("/facts", json=body, timeout=10)
+        except httpx.HTTPError as e:
+            raise AgentError("unavailable", type(e).__name__) from e
+        try:
+            data = resp.json()
+            if resp.status_code == 409:
+                raise FactError(_FACT_ERRORS[data["error"]])
+            if resp.status_code != 200:
+                raise AgentError("failed", f"HTTP {resp.status_code}")
+            return Facts(tuple(Fact(f["id"], f["fact"], f["added_by"]) for f in data["facts"]), data["used"], data["max"])
+        except (ValueError, KeyError, TypeError) as e:
+            raise AgentError("failed", f"Malformed facts: {type(e).__name__}") from e
 
     def count(self, use: ModelUse) -> None:
         """Have the agent add a model call that the bot made itself to the tokens used. Nobody waits for it."""

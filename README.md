@@ -109,6 +109,15 @@ along with each question. "Forget our conversation" clears it. It also keeps sho
 "Bob is vegan", up to 30,000 characters in total, and replies with a 🧠 line whenever it changes one. Ask
 what it remembers, or tell it to forget something.
 
+`/memory` (or `/paměť`) manages those facts directly, without the model:
+
+- `/memory` lists them with their numbers, `/memory find <text>` only the ones that match,
+- `/memory add <fact>`, `/memory edit 3 <fact>`, `/memory remove 3 5`.
+
+**Ignoring someone.** `/ignore @Bob` makes the bot leave Bob alone: no answers, commands, reactions or embeds, until anyone
+writes `/unignore @Bob`. Bob can do it too, with just `/unignore`. `/ignore` alone shows who's ignored. Bob's ordinary
+messages still count for `/tldr`, and Bob can still confirm or stop what the bot is doing. It applies in every group and survives restarts.
+
 **Token use.** Ask how many tokens it used. It adds up what e-INFRA reports with every answer, by day and model,
 including `/tldr`, pictures and reactions, and keeps only those numbers. It can't read
 <https://llm.ai.e-infra.cz/usage>, which needs a person's sign-in and covers their whole account.
