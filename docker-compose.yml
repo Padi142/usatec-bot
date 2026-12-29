@@ -71,6 +71,7 @@ services:
       - LLM_API_KEY=${LLM_API_KEY:?}
       - LLM_BASE_URL=${LLM_BASE_URL:-https://llm.ai.e-infra.cz/v1}
       - ASK_MODEL=${ASK_MODEL:-agentic}
+      - ASK_CONTEXT_CHARS=${ASK_CONTEXT_CHARS:-}
       - EXA_API_KEY=${EXA_API_KEY:-}
       - E2B_API_KEY=${E2B_API_KEY:-}
       - DB_PATH=/data/agent.db

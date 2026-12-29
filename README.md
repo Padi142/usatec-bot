@@ -30,7 +30,7 @@ The bot also reacts to group messages by topic: 🐈 cats, 🐦 birds, 🍺 beer
 and 🛏️ sleep. Most messages get no reaction. A decision model (`REACTION_MODEL`, by default
 [`vllm-sr-d3-flash`](https://huggingface.co/vllm-sr/d3-flash)) decides this for every message,
 so reactions have a small token cost. If your `LLM_BASE_URL` has no decision models, set `REACTION_MODEL` to a chat
-model served by vLLM. Other servers may not support the constrained answers it relies on.
+model served by vLLM or llama.cpp. Other servers may reject the options it's asked with.
 
 Independently of reactions, an ordinary group message sent between 02:00 and 06:00
 Europe/Prague time has a 5% chance of getting a quoted `PADEJ SPAT` reply. Commands
@@ -93,7 +93,8 @@ as a new message. If two people have the same name, neither is tagged.
 `/ask` and `/prompt` are shortcuts for a mention and do exactly the same. They can also pick a model for one
 question: `/ask glm-5.3 <question>`. The first word only counts as a model when `/model` lists one by that name, so
 `/ask python 3.15 changes?` asks about Python. Otherwise it's
-the `/model` choice, or `ASK_MODEL` (by default the `agentic` alias).
+the `/model` choice, or `ASK_MODEL` (by default the `agentic` alias). If the model has a small context window, lower
+`ASK_CONTEXT_CHARS`, past which old tool results get shortened.
 
 The answers come from a small agent built on the [AI SDK](https://ai-sdk.dev), in the `agent`
 container (see [`agent/`](agent/)).

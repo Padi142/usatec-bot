@@ -18,3 +18,12 @@ it("shortens only what tools returned a while ago, and only once it's too much",
   expect(JSON.stringify(fitted[1])).toContain("[shortened");
   expect(JSON.stringify(fitted).length).toBeLessThan(MAX_CONTEXT_CHARS);
 });
+
+it("cuts newer tool results too when the limit is small, and keeps the newest whole if it fits", () => {
+  const question: ModelMessage = { role: "user", content: "q" };
+  const messages = [question, ...Array.from({ length: 5 }, () => result("x".repeat(20_000)))];
+  const fitted = fitMessages(messages, 50_000);
+  expect(JSON.stringify(fitted).length).toBeLessThanOrEqual(50_000);
+  expect(JSON.stringify(fitted[1])).toContain("[shortened");
+  expect(fitted.slice(-2)).toEqual(messages.slice(-2));
+});

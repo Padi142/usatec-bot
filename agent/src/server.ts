@@ -177,6 +177,7 @@ function main(): void {
     baseURL: (process.env["LLM_BASE_URL"]?.trim() || "https://llm.ai.e-infra.cz/v1").replace(/\/+$/, ""),
     apiKey: required("LLM_API_KEY"),
     defaultModel,
+    contextChars: Number(process.env["ASK_CONTEXT_CHARS"]) || undefined,
     exaApiKey,
     sandbox: e2bApiKey === undefined ? undefined : new GroupSandbox(e2bSandboxes(e2bApiKey, home), store),
     home,

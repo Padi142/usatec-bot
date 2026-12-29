@@ -508,7 +508,7 @@ async def test_llm_choose():
 
 
 async def test_llm_choose_with_a_chat_model():
-    def answer(content: str) -> httpx.MockTransport:
+    def answer(content: str, thinking: tuple[dict, ...] = ()) -> httpx.MockTransport:
         def handler(request: httpx.Request):
             assert request.url.path == "/v1/chat/completions"
             body = json.loads(request.content)
@@ -517,7 +517,8 @@ async def test_llm_choose_with_a_chat_model():
             assert user == "<message>\nhi\n</message>"
             assert body["structured_outputs"] == {"choice": ["0", "1"]}
             assert body["chat_template_kwargs"] == {"enable_thinking": False}
-            tokens = [{"token": content, "logprob": math.log(0.8)}, {"token": "<end>", "logprob": math.log(0.5)}]
+            assert body["thinking_budget_tokens"] == 0
+            tokens = [*thinking, {"token": content, "logprob": math.log(0.8)}, {"token": "<end>", "logprob": math.log(0.5)}]
             return httpx.Response(
                 200, json={"choices": [{"message": {"content": content}, "logprobs": {"content": tokens}}]}
             )
@@ -529,7 +530,11 @@ async def test_llm_choose_with_a_chat_model():
     choice = await llm.choose("hi", "Which?", criteria, "chatty")
     assert choice.label == "🐈" and choice.confidence == pytest.approx(0.4)
 
-    for unusable in ("7", "cats", ""):
+    # llama.cpp's forced end of thinking is very unlikely, which says nothing about the answer.
+    llm._http._transport = answer("0", ({"token": "[THINK]", "logprob": 0.0}, {"token": "[/THINK]", "logprob": -23.6}))
+    assert (await llm.choose("hi", "Which?", criteria, "chatty")).confidence == pytest.approx(0.4)
+
+    for unusable in ("7", "-1", "cats", ""):
         llm._http._transport = answer(unusable)
         with pytest.raises(LLMError):
             await llm.choose("hi", "Which?", criteria, "chatty")

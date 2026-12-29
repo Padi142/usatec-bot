@@ -82,7 +82,7 @@ class Config:
     allowed_groups: frozenset[str]
 
     cat_gen_api_key: str | None = None
-    # Judges every group message: a decision model on /systemone, or a chat model served by vLLM.
+    # Judges every group message: a decision model on /systemone, or a chat model served by vLLM or llama.cpp.
     reaction_model: str = "vllm-sr-d3-flash"
     # Describes pictures, judges them for reactions and picks new sticker emojis. Has to read images.
     vision_model: str = "gemma4"

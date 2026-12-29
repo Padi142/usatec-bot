@@ -133,6 +133,8 @@ export type AgentConfig = {
   browserURL: string | undefined;
   /** The optional home connection, for sites that block data centers. */
   home?: HomeProxy | undefined;
+  /** Replaces MAX_CONTEXT_CHARS, for a model with a small context window. */
+  contextChars?: number | undefined;
   /** Replaces MAX_STEPS in tests. */
   maxSteps?: number;
   /** Where fetch may connect. Tests loosen it to reach a local server; by default only public addresses. */
@@ -322,7 +324,7 @@ export function createAsk(config: AgentConfig, model?: (slug: string) => Languag
       // The last step, or the first one with little time left, gets no tools and is told to
       // answer, so the loop ends with an answer instead of a tool call or a timeout.
       prepareStep: ({ stepNumber, messages: soFar }) => ({
-        messages: fitMessages(soFar),
+        messages: fitMessages(soFar, config.contextChars),
         ...(        answerOnly || stepNumber >= maxSteps - 1 || trace.elapsed() >= timeoutMs - ANSWER_TIME_MS
           ? { activeTools: [], instructions: `${system}\n\n${LAST_STEP}` }
           : {}),
