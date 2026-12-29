@@ -3,6 +3,7 @@ import base64
 import io
 import json
 import logging
+import math
 import random
 import sqlite3
 import os
@@ -493,17 +494,45 @@ async def test_llm_choose():
     def handler(request: httpx.Request):
         assert request.url.path == "/v1/systemone"
         body = json.loads(request.content)
-        assert body["model"] == "d3" and body["state"] == "hi"
+        assert body["model"] == "vllm-sr-d3" and body["state"] == "hi"
         assert body["questions"]["answer"] == {"type": "choice", "instructions": "Which?", "criteria": {"a": "A"}}
         return httpx.Response(200, json={"answers": {"answer": {"choice": "a", "confidence": 0.9}}})
 
     llm = LLMClient("http://llm/v1", None, 10)
     llm._http._transport = httpx.MockTransport(handler)
-    assert await llm.choose("hi", "Which?", {"a": "A"}, "d3") == Choice("a", 0.9)
+    assert await llm.choose("hi", "Which?", {"a": "A"}, "vllm-sr-d3") == Choice("a", 0.9)
 
     llm._http._transport = httpx.MockTransport(lambda r: httpx.Response(200, json={"answers": {}}))
     with pytest.raises(LLMError):
-        await llm.choose("hi", "Which?", {"a": "A"}, "d3")
+        await llm.choose("hi", "Which?", {"a": "A"}, "vllm-sr-d3")
+
+
+async def test_llm_choose_with_a_chat_model():
+    def answer(content: str) -> httpx.MockTransport:
+        def handler(request: httpx.Request):
+            assert request.url.path == "/v1/chat/completions"
+            body = json.loads(request.content)
+            system, user = (m["content"] for m in body["messages"])
+            assert "Which?" in system and "0: cats\n1: Anything else" in system
+            assert user == "<message>\nhi\n</message>"
+            assert body["structured_outputs"] == {"choice": ["0", "1"]}
+            assert body["chat_template_kwargs"] == {"enable_thinking": False}
+            tokens = [{"token": content, "logprob": math.log(0.8)}, {"token": "<end>", "logprob": math.log(0.5)}]
+            return httpx.Response(
+                200, json={"choices": [{"message": {"content": content}, "logprobs": {"content": tokens}}]}
+            )
+        return httpx.MockTransport(handler)
+
+    llm = LLMClient("http://llm/v1", None, 10)
+    criteria = {"🐈": "cats", "none": "Anything else"}
+    llm._http._transport = answer("0")
+    choice = await llm.choose("hi", "Which?", criteria, "chatty")
+    assert choice.label == "🐈" and choice.confidence == pytest.approx(0.4)
+
+    for unusable in ("7", "cats", ""):
+        llm._http._transport = answer(unusable)
+        with pytest.raises(LLMError):
+            await llm.choose("hi", "Which?", criteria, "chatty")
 
 
 async def test_llm_describe_images():

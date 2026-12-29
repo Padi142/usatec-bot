@@ -782,11 +782,11 @@ async def test_tokens_of_the_bots_own_model_calls_reach_the_agent():
     llm = LLMClient("http://llm/v1", None, 10, on_use=agent.count)
     llm._http._transport = httpx.MockTransport(llm_handler)
     assert await llm.summarize("[t] A: hi", "deepseek") == "Hi"
-    await llm.choose("hi", "Which?", {"a": "A"}, "d3")
+    await llm.choose("hi", "Which?", {"a": "A"}, "vllm-sr-d3")
     await agent.close()
     assert sent == [
         {"model": "deepseek", "input": 54, "cached": 20, "output": 49, "cost": 0.5},
-        {"model": "d3", "input": 86, "cached": 0, "output": 0, "cost": 0.5},
+        {"model": "vllm-sr-d3", "input": 86, "cached": 0, "output": 0, "cost": 0.5},
     ]
 
 

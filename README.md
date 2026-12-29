@@ -29,7 +29,8 @@ bot answers with `ASK_MODEL` and says so.
 The bot also reacts to group messages by topic: 🐈 cats, 🐦 birds, 🍺 beer, 🚲 bicycles
 and 🛏️ sleep. Most messages get no reaction. A decision model (`REACTION_MODEL`, by default
 [`vllm-sr-d3-flash`](https://huggingface.co/vllm-sr/d3-flash)) decides this for every message,
-so reactions have a small token cost.
+so reactions have a small token cost. If your `LLM_BASE_URL` has no decision models, set `REACTION_MODEL` to a chat
+model served by vLLM. Other servers may not support the constrained answers it relies on.
 
 Independently of reactions, an ordinary group message sent between 02:00 and 06:00
 Europe/Prague time has a 5% chance of getting a quoted `PADEJ SPAT` reply. Commands
@@ -44,7 +45,7 @@ The rules can be changed in a group, or in a direct message to the bot:
 Pictures get reactions too, so a cat photo gets 🐈 even without a caption. A vision model
 (`VISION_MODEL`, by default `gemma4`) describes up to 4 photos of a message (JPEG, PNG or WebP,
 up to 5 MB each), including any readable text in screenshots. That description is saved with the
-message for `/tldr` summaries, and the decision model judges it together with the text.
+message for `/tldr` summaries, and the reaction model judges it together with the text.
 d3-flash reads images itself, but e-INFRA's gateway drops them. Videos, GIFs and files aren't judged.
 
 Stickers get reactions too, judged by the emoji their pack gives them and by their picture, which
