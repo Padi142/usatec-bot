@@ -57,7 +57,8 @@ CREATE TABLE IF NOT EXISTS jobs (
   sender   TEXT NOT NULL,
   title    TEXT NOT NULL,
   prompt   TEXT NOT NULL,
-  running  INTEGER NOT NULL DEFAULT 0
+  running  INTEGER NOT NULL DEFAULT 0,
+  schedule_id INTEGER -- the scheduled prompt that started it, NULL for any other job
 );
 -- Tokens used per Prague day and model, see src/usage.ts. input includes cached, and cost is in dollars.
 CREATE TABLE IF NOT EXISTS model_use (
@@ -92,7 +93,7 @@ const Schedule = z.object({
   prompt: z.string().nullable(), cron: z.string().nullable(), next_run: z.number(),
 });
 export type Schedule = z.infer<typeof Schedule>;
-const Job = z.object({ id: z.number(), group_id: z.string(), sender: z.string(), title: z.string(), prompt: z.string(), running: z.number() });
+const Job = z.object({ id: z.number(), group_id: z.string(), sender: z.string(), title: z.string(), prompt: z.string(), running: z.number(), schedule_id: z.number().nullable() });
 export type Job = z.infer<typeof Job>;
 const UsedModel = z.object({ model: z.string(), calls: z.number(), input: z.number(), cached: z.number(), output: z.number(), cost: z.number() });
 export type UsedModel = z.infer<typeof UsedModel>;
@@ -114,6 +115,10 @@ export class Store {
   constructor(path: string) {
     this.#db = new DatabaseSync(path);
     this.#db.exec(SCHEMA);
+    // Databases from before jobs knew their schedule.
+    if (this.#db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name = 'schedule_id'").get() === undefined) {
+      this.#db.exec("ALTER TABLE jobs ADD COLUMN schedule_id INTEGER");
+    }
   }
 
   close(): void {
@@ -252,11 +257,11 @@ export class Store {
     return z.array(Job).parse(this.#db.prepare("SELECT * FROM jobs ORDER BY id").all());
   }
 
-  addJob({ group_id, sender, title, prompt }: Omit<Job, "id" | "running">): Job {
+  addJob({ group_id, sender, title, prompt, schedule_id = null }: Omit<Job, "id" | "running" | "schedule_id"> & Partial<Pick<Job, "schedule_id">>): Job {
     return Job.parse(
       this.#db
-        .prepare("INSERT INTO jobs (group_id, sender, title, prompt) VALUES (?, ?, ?, ?) RETURNING *")
-        .get(group_id, toLine(sender), title, prompt),
+        .prepare("INSERT INTO jobs (group_id, sender, title, prompt, schedule_id) VALUES (?, ?, ?, ?, ?) RETURNING *")
+        .get(group_id, toLine(sender), title, prompt, schedule_id),
     );
   }
 

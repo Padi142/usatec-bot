@@ -256,6 +256,43 @@ describe("scheduled prompts", () => {
     expect(await bot.drain()).toEqual(["✅ J1 for Bob: Weather\n\nResult"]);
   });
 
+  it("can end their own schedule, once the group gets the result", async () => {
+    const bot = boot(path);
+    await bot.schedule("0 8 * * *");
+    await bot.schedule("0 9 * * *");
+    await bot.drain();
+    const runAt = async (time: string) => {
+      vi.setSystemTime(new Date(time));
+      await bot.drain();
+      const run = bot.runs.at(-1);
+      run?.options?.endSchedule?.();
+      return run;
+    };
+    // A run that fails after asking for it doesn't end anything.
+    (await runAt("2026-12-19T07:00:00Z"))?.fail(new Error("broken"));
+    await vi.advanceTimersByTimeAsync(0);
+    await bot.drain();
+    expect(bot.store.schedules().map(({ id }) => id).sort()).toEqual([1, 2]);
+    vi.setSystemTime(new Date("2026-12-19T08:00:00Z"));
+    await bot.drain();
+    bot.runs.at(-1)?.finish();
+    await vi.advanceTimersByTimeAsync(0);
+    await bot.drain();
+    (await runAt("2026-12-20T07:00:00Z"))?.finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await bot.drain()).toEqual(["✅ J3 for Bob: Weather\n\nResult", "🏁 S1 is done and won't run again: Weather"]);
+    expect(bot.store.schedules().map(({ id }) => id)).toEqual([2]);
+  });
+
+  it("have nothing to end when they run once, like other jobs", async () => {
+    const bot = boot(path);
+    await bot.job("first");
+    await bot.tasks.tools({ group: "g", sender: "Bob" }).schedule_prompt.execute?.({ title: "Once", prompt: "Look", inMinutes: 1 }, options);
+    vi.setSystemTime(NOW.getTime() + MINUTE);
+    await bot.drain();
+    expect(bot.runs.map((run) => run.options?.endSchedule)).toEqual([undefined, undefined]);
+  });
+
   it("wait for the bot, and for a free place in the queue", async () => {
     const bot = boot(path);
     await bot.schedule("0 8 * * *");
@@ -290,13 +327,16 @@ describe("the bot's call", () => {
   });
 });
 
-it("works on a database from before there were tasks", async () => {
+it("works on an older database", async () => {
   const old = new DatabaseSync(path);
   old.exec("CREATE TABLE facts (id INTEGER PRIMARY KEY AUTOINCREMENT, fact TEXT NOT NULL, added_by TEXT NOT NULL)");
+  old.exec("CREATE TABLE jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT NOT NULL, sender TEXT NOT NULL, title TEXT NOT NULL, prompt TEXT NOT NULL, running INTEGER NOT NULL DEFAULT 0)");
+  old.exec("INSERT INTO jobs (group_id, sender, title, prompt) VALUES ('g', 'Bob', 'old', 'Do old')");
   old.exec("INSERT INTO facts (fact, added_by) VALUES ('Bob is vegan', 'Bob')");
   old.close();
   const bot = boot(path);
   await bot.remind({ text: "buy beer", inMinutes: 1 });
   expect(bot.store.schedules()).toHaveLength(1);
   expect(bot.store.facts()).toHaveLength(1);
+  expect(bot.runs.map(({ request }) => request.question)).toEqual(["Do old"]);
 });

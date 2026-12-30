@@ -197,6 +197,16 @@ describe("createAsk", () => {
     expect(JSON.stringify(model().doGenerateCalls)).not.toContain("group-id");
   });
 
+  it("lets a repeating job end its schedule, and nothing else about tasks", async () => {
+    const base = configure();
+    const { model, prompts } = scripted(toolCalls([{ toolName: "end_schedule", input: {} }]), answer("It's in stock."));
+    const endSchedule = vi.fn();
+    await createAsk({ ...base, tasks: createTasks(base.store, createApprovals()) }, model)({ question: "Check it", group: "g" }, { background: true, endSchedule });
+    expect(endSchedule).toHaveBeenCalledOnce();
+    expect(model().doGenerateCalls[0]?.tools?.map(({ name }) => name).filter((name) => /job|remind|schedule|task/.test(name))).toEqual(["end_schedule"]);
+    expect(prompts[0]?.system).toContain("This job repeats on a schedule");
+  });
+
   it("leaves room on the API key, however many questions and jobs run", async () => {
     let running = 0;
     let most = 0;

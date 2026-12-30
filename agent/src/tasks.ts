@@ -103,7 +103,7 @@ export function createTasks(store: Store, approvals: Approvals) {
         }
       } else if (store.jobs().length + store.unsentPosts().length < MAX_JOBS) {
         store.transaction(() => {
-          store.addJob({ group_id, sender, title: `${title}${lateNote(next_run)}`, prompt });
+          store.addJob({ group_id, sender, title: `${title}${lateNote(next_run)}`, prompt, schedule_id: id });
           advance(schedule);
         });
         void work();
@@ -176,11 +176,21 @@ export function createTasks(store: Store, approvals: Approvals) {
     running.set(id, abort);
     void work(); // The next one doesn't have to wait for this one.
     const started = Date.now();
+    // Gone already if it was to run only once.
+    const ownSchedule = () => store.schedules().find((s) => s.id === job.schedule_id);
+    let endSchedule = false;
     const name = `${jobName(job)} for ${sender}: ${title}`;
     const finish = (report: Omit<Parameters<Store["addPost"]>[0], "group_id">, notices: string[] = []) =>
       store.transaction(() => {
         // Not when someone cancelled it meanwhile. What it did until then still has to be known.
-        if (store.removeJob(id)) store.addPost({ group_id, ...report });
+        if (store.removeJob(id)) {
+          store.addPost({ group_id, ...report });
+          const schedule = endSchedule ? ownSchedule() : undefined;
+          if (schedule !== undefined) {
+            store.removeSchedule(schedule.id);
+            store.addPost({ group_id, text: `🏁 ${scheduleName(schedule)} is done and won't run again: ${schedule.title}` });
+          }
+        }
         // On their own and without Markdown, which would eat characters of a sign-in link.
         if (notices.length > 0) store.addPost({ group_id, text: notices.join("\n\n") });
       });
@@ -195,11 +205,15 @@ export function createTasks(store: Store, approvals: Approvals) {
         requests.delete(message); // Too late to ask, if the bot hasn't yet.
         return approved;
       };
-      const { answer, sources, notices, images } = await ask({ question: prompt, group: group_id, run: jobName(job), sender, ...(chosenModel !== undefined ? { model: chosenModel } : {}) }, { signal: abort.signal, approve, background: true });
+      const { answer, sources, notices, images } = await ask({ question: prompt, group: group_id, run: jobName(job), sender, ...(chosenModel !== undefined ? { model: chosenModel } : {}) }, {
+        signal: abort.signal, approve, background: true,
+        ...(ownSchedule() !== undefined ? { endSchedule: () => void (endSchedule = true) } : {}),
+      });
       const links = sources.length > 0 ? `\n\nSources:\n${sources.map(({ url }) => `- ${url}`).join("\n")}` : "";
       finish({ text: `✅ ${name}\n\n${answer}${links}`, markdown: true, images }, notices);
       console.log(`job ok ms=${Date.now() - started}`);
     } catch (error) {
+      endSchedule = false; // The group didn't get the result, so the next run has to try again.
       const ms = Date.now() - started;
       const known = error instanceof AskError;
       console.error(`job failed code=${known ? error.code : error instanceof Error ? error.name : typeof error} ms=${ms}`);
@@ -270,7 +284,11 @@ export function createTasks(store: Store, approvals: Approvals) {
       }),
       schedule_prompt: tool({
         description: "Do something at a time, once or repeating, and post the result, like the weather every morning. Each run is a background job.",
-        inputSchema: z.object({ title, prompt, ...whenInput }),
+        inputSchema: z.object({
+          title,
+          prompt: prompt.describe(`${prompt.description}. If it repeats only until something happens, say what, and that the run which sees it should call end_schedule`),
+          ...whenInput,
+        }),
         execute: async ({ title, prompt, ...when }) => addSchedule(toLine(title), prompt, when),
       }),
       start_job: tool({

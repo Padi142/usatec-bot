@@ -138,7 +138,8 @@ or J4, whenever one is set up or cancelled, and never needs a 👍 for that.
 Times are in Prague, also when the clocks change. There can be 100 reminders and scheduled prompts
 together, and 20 jobs, of which 4 run at once for up to 8 hours each. A job has the same tools as a
 mention and asks for a 👍 for the same things. It only sees the instructions the bot wrote for it, not
-the conversation, and it can't start jobs or reminders itself.
+the conversation, and it can't start jobs or reminders itself. One that repeats can end its own schedule,
+so `@Ušatec check every morning whether it's in stock, until it is` stops by itself.
 
 They survive restarts. Whatever was due while the bot was down comes once it's back, only once however
 often it was missed, and says that it's late. In rare cases a message arrives twice. A job that a restart
